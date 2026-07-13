@@ -331,6 +331,8 @@ def optimize_shifts_coarse_to_fine(
     n_control_points: int = 7,
     smoothness_weight: float = 0.0,
     curvature_weight: float = 0.0,
+    sparse_outlier_weight: float = 0.0,
+    sparse_epsilon_pixels: float = 1e-3,
 ):
     """Two-phase optimization: smooth spline followed by per-tilt fine adjustment.
 
@@ -363,6 +365,10 @@ def optimize_shifts_coarse_to_fine(
         First-order regularization weight for the per-tilt fine phase.
     curvature_weight : float
         Second-order regularization weight for the per-tilt fine phase.
+    sparse_outlier_weight : float
+        L1-like penalty for the per-tilt outlier component in the fine phase.
+    sparse_epsilon_pixels : float
+        Pseudo-Huber smoothing radius in pixels for sparse outliers.
 
     Returns
     -------
@@ -403,6 +409,8 @@ def optimize_shifts_coarse_to_fine(
         device=device,
         smoothness_weight=smoothness_weight,
         curvature_weight=curvature_weight,
+        sparse_outlier_weight=sparse_outlier_weight,
+        sparse_epsilon_pixels=sparse_epsilon_pixels,
     )
     all_loss_values.extend(loss_values)
     print(f"  Per-tilt loss: {loss_values[0]:.4f} -> {loss_values[-1]:.4f}")

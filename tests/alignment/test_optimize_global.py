@@ -8,6 +8,7 @@ from warpylib import TiltSeries
 from miss_alignment.alignment.optimize_global import (
     angle_aware_shift_regularization,
     optimize_shifts,
+    sparse_outlier_regularization,
 )
 
 
@@ -93,6 +94,51 @@ def test_angle_aware_regularization_backpropagates_to_corrections():
     assert shifts_x.grad is not None
     assert shifts_x.grad.abs().sum() > 0
     assert shifts_y.grad is not None
+
+
+def test_sparse_outlier_regularization_is_zero_without_outliers():
+    zeros = torch.zeros(5)
+
+    penalty = sparse_outlier_regularization(
+        outlier_x=zeros,
+        outlier_y=zeros,
+        pixel_size=2.0,
+        weight=1.0,
+    )
+
+    assert penalty.item() == pytest.approx(0.0, abs=1e-8)
+
+
+def test_sparse_outlier_regularization_approaches_l1():
+    outlier_x = torch.tensor([0.0, 20.0])
+    outlier_y = torch.tensor([0.0, -10.0])
+
+    penalty = sparse_outlier_regularization(
+        outlier_x=outlier_x,
+        outlier_y=outlier_y,
+        pixel_size=2.0,
+        weight=1.0,
+        epsilon_pixels=1e-6,
+    )
+    expected_l1_mean = torch.tensor([0.0, 0.0, 10.0, 5.0]).mean()
+
+    assert penalty.item() == pytest.approx(expected_l1_mean.item(), rel=1e-5)
+
+
+def test_sparse_outlier_regularization_has_finite_gradients():
+    outlier_x = torch.tensor([0.0, 4.0], requires_grad=True)
+    outlier_y = torch.tensor([-2.0, 0.0], requires_grad=True)
+
+    penalty = sparse_outlier_regularization(
+        outlier_x=outlier_x,
+        outlier_y=outlier_y,
+        pixel_size=2.0,
+        weight=0.5,
+    )
+    penalty.backward()
+
+    assert torch.isfinite(outlier_x.grad).all()
+    assert torch.isfinite(outlier_y.grad).all()
 
 
 def test_optimize_shifts_raises_on_nan_in_global_shifts():

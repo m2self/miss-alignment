@@ -167,6 +167,14 @@ def infer_miss_align(
                 "curvature_weight",
                 alignment_config.get("curvature_weight", 0.0),
             ),
+            sparse_outlier_weight=iteration_settings.get(
+                "sparse_outlier_weight",
+                alignment_config.get("sparse_outlier_weight", 0.0),
+            ),
+            sparse_epsilon_pixels=iteration_settings.get(
+                "sparse_epsilon_pixels",
+                alignment_config.get("sparse_epsilon_pixels", 1e-3),
+            ),
         )
 
         # make copies of the xml files after alignment

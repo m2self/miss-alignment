@@ -80,6 +80,39 @@ def angle_aware_shift_regularization(
     return penalty
 
 
+def sparse_outlier_regularization(
+    outlier_x: torch.Tensor,
+    outlier_y: torch.Tensor,
+    pixel_size: float,
+    weight: float = 0.0,
+    epsilon_pixels: float = 1e-3,
+) -> torch.Tensor:
+    """Apply a differentiable L1-like penalty to sparse per-tilt jumps.
+
+    Offsets are converted from Angstroms to pixels before applying a
+    pseudo-Huber penalty. Near zero it is smooth and quadratic; away from zero
+    it approaches L1, so isolated tilt outliers need not distort the smooth
+    angular trajectory.
+    """
+    if weight < 0:
+        raise ValueError("Sparse outlier weight must be non-negative")
+    if pixel_size <= 0:
+        raise ValueError("pixel_size must be greater than zero")
+    if epsilon_pixels <= 0:
+        raise ValueError("epsilon_pixels must be greater than zero")
+    if outlier_x.shape != outlier_y.shape:
+        raise ValueError("Outlier shifts must have matching shapes")
+
+    zero = (outlier_x.sum() + outlier_y.sum()) * 0.0
+    if weight == 0:
+        return zero
+
+    outliers_pixels = torch.stack([outlier_y, outlier_x], dim=-1) / pixel_size
+    pseudo_huber = torch.sqrt(outliers_pixels.square() + epsilon_pixels**2)
+    pseudo_huber = pseudo_huber - epsilon_pixels
+    return weight * pseudo_huber.mean()
+
+
 def optimize_shifts(
     model: MissAlignment,
     tilt_series: TiltSeries,
@@ -94,6 +127,8 @@ def optimize_shifts(
     max_retries: int = 3,
     smoothness_weight: float = 0.0,
     curvature_weight: float = 0.0,
+    sparse_outlier_weight: float = 0.0,
+    sparse_epsilon_pixels: float = 1e-3,
 ):
     """Find shifts to optimize model score.
 
@@ -130,14 +165,21 @@ def optimize_shifts(
     curvature_weight : float
         Weight of the second-order angle-aware correction penalty. Only used for
         ``setting="global"``. Default 0 disables it.
+    sparse_outlier_weight : float
+        L1-like penalty weight for a separate per-tilt outlier component. Only
+        used for ``setting="global"``. Default 0 keeps the legacy parameterization.
+    sparse_epsilon_pixels : float
+        Pseudo-Huber smoothing radius in pixels for the sparse component.
 
     Returns
     -------
     tuple[TiltSeries, list[float]]
         Optimized tilt series and list of loss values.
     """
-    if smoothness_weight < 0 or curvature_weight < 0:
+    if smoothness_weight < 0 or curvature_weight < 0 or sparse_outlier_weight < 0:
         raise ValueError("Alignment regularization weights must be non-negative")
+    if sparse_epsilon_pixels <= 0:
+        raise ValueError("sparse_epsilon_pixels must be greater than zero")
 
     # Store original tilt series state in case all retries fail
     original_tilt_axis_offset_y = tilt_series.tilt_axis_offset_y.clone()
@@ -222,6 +264,8 @@ def optimize_shifts(
                 original_precision=original_precision,
                 smoothness_weight=smoothness_weight,
                 curvature_weight=curvature_weight,
+                sparse_outlier_weight=sparse_outlier_weight,
+                sparse_epsilon_pixels=sparse_epsilon_pixels,
             )
         except AlignmentNanError:
             retries_left -= 1
@@ -322,6 +366,8 @@ def _optimize_shifts_inner(
     original_precision: str,
     smoothness_weight: float,
     curvature_weight: float,
+    sparse_outlier_weight: float,
+    sparse_epsilon_pixels: float,
 ):
     """Inner optimization function that can raise AlignmentNanError.
 
@@ -361,6 +407,13 @@ def _optimize_shifts_inner(
             device=device,
         )
         parameters = [shifts_y, shifts_x]
+        if sparse_outlier_weight > 0:
+            outlier_y = torch.zeros_like(shifts_y, requires_grad=True, device=device)
+            outlier_x = torch.zeros_like(shifts_x, requires_grad=True, device=device)
+            parameters.extend([outlier_y, outlier_x])
+        else:
+            outlier_y = torch.zeros_like(shifts_y)
+            outlier_x = torch.zeros_like(shifts_x)
     elif len(setting) == 2:  # TODO add case of starting from existent grid
         # movement grids - these should receive gradients
         grid_dims = [setting[0], setting[1], tilt_series.n_tilts]
@@ -423,7 +476,12 @@ def _optimize_shifts_inner(
         # If found, return large penalty to make line search reject this step
         nan_in_params = False
         if setting == "global":
-            if torch.isnan(shifts_x).any() or torch.isnan(shifts_y).any():
+            if (
+                torch.isnan(shifts_x).any()
+                or torch.isnan(shifts_y).any()
+                or torch.isnan(outlier_x).any()
+                or torch.isnan(outlier_y).any()
+            ):
                 nan_in_params = True
         elif len(setting) == 2:
             if torch.isnan(leaf_variable_x).any() or torch.isnan(leaf_variable_y).any():
@@ -441,8 +499,12 @@ def _optimize_shifts_inner(
 
         # update the alignments
         if setting == "global":
-            tilt_series.tilt_axis_offset_y = initial_tilt_axis_offset_y + shifts_y
-            tilt_series.tilt_axis_offset_x = initial_tilt_axis_offset_x + shifts_x
+            tilt_series.tilt_axis_offset_y = (
+                initial_tilt_axis_offset_y + shifts_y + outlier_y
+            )
+            tilt_series.tilt_axis_offset_x = (
+                initial_tilt_axis_offset_x + shifts_x + outlier_x
+            )
 
         batches = int(math.ceil(positions.shape[0] / batch_size))
         total_samples = positions.shape[0]
@@ -517,8 +579,17 @@ def _optimize_shifts_inner(
                 smoothness_weight=smoothness_weight,
                 curvature_weight=curvature_weight,
             )
+            regularization = regularization + sparse_outlier_regularization(
+                outlier_x=outlier_x,
+                outlier_y=outlier_y,
+                pixel_size=pixel_size,
+                weight=sparse_outlier_weight,
+                epsilon_pixels=sparse_epsilon_pixels,
+            )
             if regularization.requires_grad and (
-                smoothness_weight > 0 or curvature_weight > 0
+                smoothness_weight > 0
+                or curvature_weight > 0
+                or sparse_outlier_weight > 0
             ):
                 regularization.backward()
 
@@ -538,8 +609,12 @@ def _optimize_shifts_inner(
 
     if setting == "global":
         # remove gradients and finalize global shifts
-        tilt_series.tilt_axis_offset_y = initial_tilt_axis_offset_y + shifts_y.detach()
-        tilt_series.tilt_axis_offset_x = initial_tilt_axis_offset_x + shifts_x.detach()
+        tilt_series.tilt_axis_offset_y = (
+            initial_tilt_axis_offset_y + shifts_y.detach() + outlier_y.detach()
+        )
+        tilt_series.tilt_axis_offset_x = (
+            initial_tilt_axis_offset_x + shifts_x.detach() + outlier_x.detach()
+        )
 
         # Recenter alignment: set the shift at zero tilt to match initial zero tilt
         # Get the current shift at the zero tilt

@@ -194,6 +194,8 @@ def optimize_shifts_iterative(
     initial_reliable_fraction: float = 1 / 2,
     smoothness_weight: float = 0.0,
     curvature_weight: float = 0.0,
+    sparse_outlier_weight: float = 0.0,
+    sparse_epsilon_pixels: float = 1e-3,
 ) -> tuple[TiltSeries, list[float]]:
     """Iterative anchored optimization for global shifts.
 
@@ -226,6 +228,10 @@ def optimize_shifts_iterative(
         Weight of the first-order angle-aware correction penalty.
     curvature_weight : float
         Weight of the second-order angle-aware correction penalty.
+    sparse_outlier_weight : float
+        L1-like penalty weight for a separate per-tilt outlier component.
+    sparse_epsilon_pixels : float
+        Pseudo-Huber smoothing radius in pixels for sparse outliers.
 
     Returns
     -------
@@ -247,6 +253,8 @@ def optimize_shifts_iterative(
             device=device,
             smoothness_weight=smoothness_weight,
             curvature_weight=curvature_weight,
+            sparse_outlier_weight=sparse_outlier_weight,
+            sparse_epsilon_pixels=sparse_epsilon_pixels,
         )
 
     return run_iterative_anchoring(

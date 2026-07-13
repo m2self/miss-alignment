@@ -6,10 +6,10 @@ general:
     # alignment modes: "global" (single pass), "anchoring" (iterative), "spline" (coarse-to-fine)
     # Smoothness/curvature weights act on correction increments in pixel units.
     # They are strongest for coarse alignment and taper during fine refinement.
-    - { downsample: 3, alignment: anchoring, smoothness_weight: 0.005, curvature_weight: 0.01 }
-    - { downsample: 2, alignment: anchoring, smoothness_weight: 0.002, curvature_weight: 0.005 }
-    - { downsample: 1, alignment: global, smoothness_weight: 0.001, curvature_weight: 0.002 }
-    - { downsample: 1, alignment: global, smoothness_weight: 0.0005, curvature_weight: 0.001 }
+    - { downsample: 3, alignment: anchoring, smoothness_weight: 0.005, curvature_weight: 0.01, sparse_outlier_weight: 0.002 }
+    - { downsample: 2, alignment: anchoring, smoothness_weight: 0.002, curvature_weight: 0.005, sparse_outlier_weight: 0.001 }
+    - { downsample: 1, alignment: global, smoothness_weight: 0.001, curvature_weight: 0.002, sparse_outlier_weight: 0.0005 }
+    - { downsample: 1, alignment: global, smoothness_weight: 0.0005, curvature_weight: 0.001, sparse_outlier_weight: 0.00025 }
     - { downsample: 1, alignment: [3, 3] }  # local refinement with a 3x3 image warping grid
     - { downsample: 1, alignment: [3, 3] }
     - { downsample: 1, alignment: [3, 3] }
@@ -54,3 +54,5 @@ tilt_series_alignment:
   # Fallbacks for iterations that do not specify their own weights. Zero disables.
   smoothness_weight: 0.0
   curvature_weight: 0.0
+  sparse_outlier_weight: 0.0
+  sparse_epsilon_pixels: 0.001

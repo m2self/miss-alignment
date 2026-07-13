@@ -60,6 +60,8 @@ def run_alignment_parallel(
     devices_list: list[int],
     smoothness_weight: float = 0.0,
     curvature_weight: float = 0.0,
+    sparse_outlier_weight: float = 0.0,
+    sparse_epsilon_pixels: float = 1e-3,
 ) -> dict[str, float]:
     """Run a job in parallel over a single or multiple GPUs. If no volume_splits are
     given the search is parallelized by splitting the angular search. If volume_splits
@@ -95,6 +97,8 @@ def run_alignment_parallel(
             "downsample": downsample,
             "smoothness_weight": smoothness_weight,
             "curvature_weight": curvature_weight,
+            "sparse_outlier_weight": sparse_outlier_weight,
+            "sparse_epsilon_pixels": sparse_epsilon_pixels,
         }
         for tilt_series in tilt_series_list
     ]
