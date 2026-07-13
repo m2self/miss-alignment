@@ -107,6 +107,10 @@ class MissAlignmentDataModule(pl.LightningDataModule):
         Total size of reconstruction pool (divided among partitions)
     dataloader_workers : int, default 2
         Number of CPU DataLoader workers per training device.
+    shift_units : str, default="pixels"
+        Units produced by the synthetic shift generator.
+    severity_levels : tuple[float, ...], optional
+        Ordered multipliers used to create listwise physical-severity examples.
     """
 
     def __init__(
@@ -122,6 +126,8 @@ class MissAlignmentDataModule(pl.LightningDataModule):
         downsample: int = 1,
         pool_size: int = DEFAULT_POOL_SIZE,
         dataloader_workers: int = 2,
+        shift_units: str = "pixels",
+        severity_levels: Optional[tuple[float, ...]] = None,
     ):
         super().__init__()
 
@@ -158,6 +164,8 @@ class MissAlignmentDataModule(pl.LightningDataModule):
         self.apply_ctf = apply_ctf
         self.downsample = downsample
         self.shift_generator = shift_generator
+        self.shift_units = shift_units
+        self.severity_levels = severity_levels
 
         # initialize the dataset and pool attributes
         self.dataset_directory = Path(dataset_directory)
@@ -238,6 +246,8 @@ class MissAlignmentDataModule(pl.LightningDataModule):
                         "apply_ctf": self.apply_ctf,
                         "downsample": self.downsample,
                         "shift_generator": self.shift_generator,
+                        "shift_units": self.shift_units,
+                        "severity_levels": self.severity_levels,
                         "stop_event": self.stop_event,
                         "tilt_series_refresh_rate": 10,
                         "device": self.reconstruction_devices[worker_id],

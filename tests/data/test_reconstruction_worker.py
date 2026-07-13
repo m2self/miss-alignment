@@ -20,6 +20,7 @@ from miss_alignment.data._reconstruction_worker import (
     reconstruction_worker,
     TiltSeriesFetcher,
     sample_positions,
+    translations_to_angstrom,
 )
 
 
@@ -401,6 +402,33 @@ class TestGenerateTranslations:
         assert torch.all(translations[:, 1] == 0.0)
 
 
+def test_translation_units_are_physically_explicit():
+    translations = torch.tensor([[1.0, -2.0]])
+
+    pixels = translations_to_angstrom(
+        translations,
+        pixel_size=10.0,
+        units="pixels",
+    )
+    physical = translations_to_angstrom(
+        translations,
+        pixel_size=10.0,
+        units="angstrom",
+    )
+
+    torch.testing.assert_close(pixels, torch.tensor([[10.0, -20.0]]))
+    torch.testing.assert_close(physical, translations)
+
+
+def test_translation_units_reject_ambiguous_values():
+    with pytest.raises(ValueError, match="must be 'pixels' or 'angstrom'"):
+        translations_to_angstrom(
+            torch.zeros(1, 2),
+            pixel_size=10.0,
+            units="nanometers",
+        )
+
+
 class TestCountPartitionFiles:
     """Test partition file counting."""
 
@@ -486,6 +514,34 @@ class TestCreatePoolReconstruction:
 
         # Check we get 4 triplets (2 particles × 2 sampled mirror combinations)
         assert len(result) == 4
+
+    def test_listwise_reconstruction_has_ordered_physical_severity(
+        self,
+        mock_tilt_series_data,
+        shift_generator,
+    ):
+        tilt_series_data = TiltSeriesData(xml_metadata_path=mock_tilt_series_data)
+        tilt_series, images, pixel_size = tilt_series_data.load_metadata_and_stack(
+            downsample=1
+        )
+
+        result = _create_pool_reconstruction(
+            tilt_series=tilt_series,
+            images=images,
+            pixel_size=pixel_size,
+            patch_size=32,
+            shift_generator=shift_generator,
+            apply_ctf=False,
+            device="cpu",
+            shift_units="angstrom",
+            severity_levels=(0.0, 0.5, 1.0),
+        )
+
+        assert len(result) == 4
+        for examples in result:
+            severities = [example[1] for example in examples]
+            assert severities[0] == 0.0
+            assert severities[0] < severities[1] < severities[2]
 
 
 class TestReconstructionWorker:

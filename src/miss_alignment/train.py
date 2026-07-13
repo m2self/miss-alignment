@@ -233,6 +233,12 @@ def _training_worker(
         "warmup_steps": model_training_config["warmup_steps"],
         "multistep_lr_scheduler": model_training_config["multistep_lr_scheduler"],
         "model_architecture": model_training_config["model_architecture"],
+        "training_objective": model_training_config.get(
+            "training_objective", "triplet"
+        ),
+        "listwise_margin_per_angstrom": float(
+            model_training_config.get("listwise_margin_per_angstrom", 0.05)
+        ),
     }
 
     if model_checkpoint is not None:
@@ -240,10 +246,25 @@ def _training_worker(
     else:
         model = MissAlignment(**model_params)
 
+    generator_config = dict(shift_generation_config)
+    shift_units = generator_config.pop("units", "pixels")
+    severity_levels = generator_config.pop("severity_levels", None)
+    if severity_levels is not None:
+        severity_levels = tuple(float(level) for level in severity_levels)
+    training_objective = model_training_config.get("training_objective", "triplet")
+    if training_objective == "listwise_severity" and severity_levels is None:
+        raise ValueError(
+            "listwise_severity training requires shift_generation.severity_levels"
+        )
+    if training_objective == "triplet" and severity_levels is not None:
+        raise ValueError(
+            "shift_generation.severity_levels requires listwise_severity training"
+        )
+
     # Each GPU uses the full batch size (effective batch size scales with GPUs)
     with MissAlignmentDataModule(
         training_directory,
-        create_default_generator(**shift_generation_config),
+        create_default_generator(**generator_config),
         reconstruction_accelerators=devices_reconstruction,
         n_training_devices=len(devices_training),
         batch_size=data_module_config["batch_size"],
@@ -253,6 +274,8 @@ def _training_worker(
         steps_per_epoch=data_module_config["steps_per_epoch"],
         pool_size=pool_size,
         dataloader_workers=dataloaders_per_trainer,
+        shift_units=shift_units,
+        severity_levels=severity_levels,
     ) as dm:
         # enter datamodule context to start the reconstruction worker pool
         # passing datamodule lets Lightning apply DistributedSampler

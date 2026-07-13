@@ -19,6 +19,9 @@ model_training:
   model_architecture: 'default'
   model_checkpoint: null  # only used as initialization for iteration 0
   loss_margin: 0.5
+  training_objective: listwise_severity
+  # A 10 Å physical error gap requires a score increase of 0.5.
+  listwise_margin_per_angstrom: 0.05
   learning_rate: 1.0e-3
   # Set to zero to disable weight decay (i.e. the AdamW optimizer)
   weight_decay: 1.0e-4
@@ -34,16 +37,19 @@ data_loading:
   steps_per_epoch: 1000           # this defines the size of an epoch
 
 # this configures the shift generation for the contrastive training of MissAlignment
-# all parameters are in units of pixels, thus shifts become larger when downsampling
+# Physical units make corruption difficulty independent of downsampling.
 shift_generation:
+  units: angstrom
+  # Reconstruct the same patch at ordered fractions of one sampled corruption.
+  severity_levels: [0.0, 0.25, 0.5, 1.0]
   trajectory_probability: .5      # these make bananas and birds
-  trajectory_max_shift: 10.0      # trajectories fall somewhere between +/- f
+  trajectory_max_shift: 100.0     # Angstrom
   jitter_probability: .5
-  jitter_max_std: 2.0             # maximum standard deviation of a normal distribution
+  jitter_max_std: 20.0            # Angstrom
   outlier_probability: .5
-  outlier_max_shift: 20.0         # outlier can maximally go to this value
+  outlier_max_shift: 200.0        # Angstrom
   fracture_probability: .5
-  fracture_max_shift: 20.0       # specific strong shifts for high tilt images up to this value
+  fracture_max_shift: 200.0       # Angstrom
 
 tilt_series_alignment:
   patch_size: 96      # same as training patch size

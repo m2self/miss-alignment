@@ -114,17 +114,29 @@ class ReconstructionPoolDataset(Dataset):
             volumes.append(vol.float())  # fp16 -> fp32
             labels.append(label)
 
-        # Validate triplet structure
-        if not (1 in labels and -1 in labels and all(i in [1, -1] for i in labels)):
+        is_triplet = (
+            len(labels) == 3
+            and 1 in labels
+            and -1 in labels
+            and all(label in [1, -1] for label in labels)
+        )
+        is_listwise = (
+            len(labels) >= 2
+            and labels[0] == 0
+            and all(
+                right > left for left, right in zip(labels[:-1], labels[1:])
+            )
+        )
+        if not (is_triplet or is_listwise):
             raise ValueError(
-                "Training examples must contain positive and negative labels."
+                "Training examples must be a +/-1 triplet or have strictly "
+                "increasing physical severity labels starting at zero."
             )
 
-        # Shuffle the triplet order
-        combined = list(zip(volumes, labels))
-        random.shuffle(combined)
-        volumes, labels = zip(*combined)
-        labels = torch.tensor(labels)
+        if is_triplet:
+            combined = list(zip(volumes, labels))
+            random.shuffle(combined)
+            volumes, labels = zip(*combined)
 
         # run normalization and augmentation (no mirroring -
         # done by reconstruction worker)
@@ -132,7 +144,9 @@ class ReconstructionPoolDataset(Dataset):
         # add empty channel dim to all volumes
         volumes = [einops.rearrange(v, "d h w -> 1 d h w") for v in volumes]
 
-        return *volumes, labels
+        if is_triplet:
+            return *volumes, torch.tensor(labels)
+        return torch.stack(volumes), torch.tensor(labels, dtype=torch.float32)
 
     def _prep_and_augment(self, volumes: list[torch.Tensor]) -> list[torch.Tensor]:
         volumes = [self._normalize(v) for v in volumes]

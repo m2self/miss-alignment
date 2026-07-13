@@ -134,6 +134,31 @@ class TestReconstructionPoolDataset:
         for volume in result[:-1]:
             assert volume.dtype == torch.float32
 
+    def test_getitem_returns_ordered_listwise_physical_levels(
+        self,
+        dataset,
+        mock_pool_dir,
+    ):
+        listwise_data = list(
+            zip(
+                [torch.randn(64, 64, 64).half() for _ in range(4)],
+                [0.0, 5.0, 10.0, 20.0],
+            )
+        )
+        for i in range(5):
+            file_path = mock_pool_dir / f"partition_0_worker_0_seq_{i}.pickle"
+            with open(file_path, "wb") as f:
+                pickle.dump(listwise_data, f)
+
+        volumes, severities = dataset[0]
+
+        assert volumes.shape == (4, 1, 64, 64, 64)
+        assert volumes.dtype == torch.float32
+        torch.testing.assert_close(
+            severities,
+            torch.tensor([0.0, 5.0, 10.0, 20.0]),
+        )
+
     def test_getitem_waits_for_files(self, dataset, mock_pool_dir, sample_data):
         """Test that __getitem__ waits when not enough files available."""
         # Start with fewer files than batch_size
@@ -233,7 +258,7 @@ class TestReconstructionPoolDataset:
 
         with pytest.raises(
             ValueError,
-            match="Training examples must contain positive and negative labels",
+            match=r"must be a \+/-1 triplet",
         ):
             dataset[0]
 

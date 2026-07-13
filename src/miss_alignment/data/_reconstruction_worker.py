@@ -117,6 +117,8 @@ def reconstruction_worker(
     stop_event: mp.Event,
     tilt_series_refresh_rate: int = 10,
     device: str | torch.device = "cpu",
+    shift_units: str = "pixels",
+    severity_levels: Optional[tuple[float, ...]] = None,
 ):
     """
     Worker process that cycles through all partitions of the reconstruction pool.
@@ -193,6 +195,8 @@ def reconstruction_worker(
             shift_generator=shift_generator,
             apply_ctf=apply_ctf,
             device=device,
+            shift_units=shift_units,
+            severity_levels=severity_levels,
         )
 
         # Write each triplet to a separate file
@@ -299,16 +303,17 @@ def _create_pool_reconstruction(
     shift_generator: Callable,
     apply_ctf: bool = True,
     device: str | torch.device = "cpu",
-) -> list[list[tuple[torch.Tensor, int]]]:
+    shift_units: str = "pixels",
+    severity_levels: Optional[tuple[float, ...]] = None,
+) -> list[list[tuple[torch.Tensor, int | float]]]:
     """
-    Create 8 mirrored triplets from a single reconstruction.
+    Create mirrored triplets or ordered physical-severity examples.
 
     Returns
     -------
-    list[list[tuple[torch.Tensor, int]]]
-        List of 8 triplets, where each triplet is a list of 3 (volume, label) tuples.
-        Positive and negative examples share the same mirror, anchor has a different
-        mirror.
+    list[list[tuple[torch.Tensor, int | float]]]
+        Triplets use +/-1 labels. Listwise examples use monotonically increasing
+        RMS alignment errors in Angstrom.
     """
 
     n_particles = 2
@@ -340,8 +345,64 @@ def _create_pool_reconstruction(
     translations = _generate_translations(
         shift_generator, projection_matrices, device=device
     )
-    # express translations in angstrom
-    translations_angstrom = translations * pixel_size
+    translations_angstrom = translations_to_angstrom(
+        translations,
+        pixel_size=pixel_size,
+        units=shift_units,
+    )
+
+    if severity_levels is not None:
+        if len(severity_levels) < 2:
+            raise ValueError("Listwise training needs at least two severity levels")
+        if severity_levels[0] != 0 or any(
+            right <= left
+            for left, right in zip(severity_levels[:-1], severity_levels[1:])
+        ):
+            raise ValueError(
+                "severity_levels must start at zero and be strictly increasing"
+            )
+
+        initial_y = tilt_series.tilt_axis_offset_y.clone()
+        initial_x = tilt_series.tilt_axis_offset_x.clone()
+        severity_volumes = []
+        for scale in severity_levels:
+            tilt_series.tilt_axis_offset_y = (
+                initial_y + translations_angstrom[:, 0] * scale
+            )
+            tilt_series.tilt_axis_offset_x = (
+                initial_x + translations_angstrom[:, 1] * scale
+            )
+            severity_volumes.append(
+                tilt_series.reconstruct_subvolumes_single(
+                    tilt_data=images,
+                    coords=reconstruction_location,
+                    pixel_size=pixel_size,
+                    size=patch_size,
+                    apply_ctf=apply_ctf,
+                    angles=rotation_angles,
+                    oversampling=2.0,
+                ).squeeze()
+            )
+
+        tilt_series.tilt_axis_offset_y = initial_y
+        tilt_series.tilt_axis_offset_x = initial_x
+        base_rms = translations_angstrom.square().sum(dim=-1).mean().sqrt()
+        base_rms = base_rms.clamp_min(1e-6).item()
+
+        listwise_examples = []
+        for i_batch in range(n_particles):
+            for mirror_combo in random.sample(MIRROR_COMBINATIONS, 2):
+                examples = [
+                    (
+                        apply_mirror(
+                            volume[i_batch].clone(), mirror_combo
+                        ).cpu(),
+                        float(scale * base_rms),
+                    )
+                    for volume, scale in zip(severity_volumes, severity_levels)
+                ]
+                listwise_examples.append(examples)
+        return listwise_examples
 
     # reconstruct aligned example with random rotation
     aligned = tilt_series.reconstruct_subvolumes_single(
@@ -403,6 +464,21 @@ def _create_pool_reconstruction(
             triplets.append(triplet)
 
     return triplets
+
+
+def translations_to_angstrom(
+    translations: torch.Tensor,
+    pixel_size: float,
+    units: str,
+) -> torch.Tensor:
+    """Convert configured synthetic shifts to physical Angstrom units."""
+    if pixel_size <= 0:
+        raise ValueError("pixel_size must be greater than zero")
+    if units == "pixels":
+        return translations * pixel_size
+    if units == "angstrom":
+        return translations
+    raise ValueError("shift units must be 'pixels' or 'angstrom'")
 
 
 def _generate_translations(

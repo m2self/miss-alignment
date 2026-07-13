@@ -122,6 +122,57 @@ class TripletMarginRankingLoss(nn.Module):
         return loss, precision_reg
 
 
+class ListwiseSeverityRankingLoss(nn.Module):
+    """Rank multiple corruptions with margins proportional to physical error."""
+
+    def __init__(
+        self,
+        margin_per_angstrom: float = 0.05,
+        precision_reg_weight: float = 0.01,
+    ):
+        super().__init__()
+        if margin_per_angstrom <= 0:
+            raise ValueError("margin_per_angstrom must be greater than zero")
+        self.margin_per_angstrom = margin_per_angstrom
+        self.precision_reg_weight = precision_reg_weight
+
+    def forward(
+        self,
+        scores: torch.Tensor,
+        log_precisions: torch.Tensor,
+        severities_angstrom: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if not (
+            scores.shape == log_precisions.shape == severities_angstrom.shape
+        ):
+            raise ValueError("Scores, precisions, and severities must have one shape")
+        if scores.ndim != 2 or scores.shape[1] < 2:
+            raise ValueError("Listwise ranking needs shape (batch, at least 2 levels)")
+        if torch.any(torch.diff(severities_angstrom, dim=1) <= 0):
+            raise ValueError("Physical severity levels must be strictly increasing")
+
+        lower, higher = torch.triu_indices(
+            scores.shape[1],
+            scores.shape[1],
+            offset=1,
+            device=scores.device,
+        )
+        score_increase = scores[:, higher] - scores[:, lower]
+        physical_gap = (
+            severities_angstrom[:, higher] - severities_angstrom[:, lower]
+        )
+        required_margin = physical_gap * self.margin_per_angstrom
+        pair_losses = F.relu(required_margin - score_increase)
+
+        precisions = log_precisions.exp()
+        pair_precision = (
+            precisions[:, lower] * precisions[:, higher]
+        ).sqrt()
+        ranking_loss = (pair_losses * pair_precision).mean()
+        precision_reg = -log_precisions.mean() * self.precision_reg_weight
+        return ranking_loss, precision_reg
+
+
 class MissAlignment(pl.LightningModule):
     in_channels: int = 1  # configuration for resnet
     num_classes: int = 1
@@ -136,6 +187,8 @@ class MissAlignment(pl.LightningModule):
         # will be saved as a hyperparameter
         multistep_lr_scheduler: Optional[dict] = None,
         model_architecture: str = "default",
+        training_objective: str = "triplet",
+        listwise_margin_per_angstrom: float = 0.05,
     ):
         super().__init__()
 
@@ -150,6 +203,15 @@ class MissAlignment(pl.LightningModule):
         self.criterion = TripletMarginRankingLoss(
             margin=margin, precision_reg_weight=precision_reg_weight
         )
+        self.listwise_criterion = ListwiseSeverityRankingLoss(
+            margin_per_angstrom=listwise_margin_per_angstrom,
+            precision_reg_weight=precision_reg_weight,
+        )
+        if training_objective not in {"triplet", "listwise_severity"}:
+            raise ValueError(
+                "training_objective must be 'triplet' or 'listwise_severity'"
+            )
+        self.training_objective = training_objective
 
         model = model_map[model_architecture]
         self.net = model()
@@ -160,6 +222,9 @@ class MissAlignment(pl.LightningModule):
         return score, log_precision
 
     def _common_step(self, batch, batch_idx):
+        if self.training_objective == "listwise_severity":
+            return self._listwise_step(batch)
+
         # get the batch data
         img1, img2, img3, target = batch
         batch_size = target.shape[0]
@@ -195,6 +260,43 @@ class MissAlignment(pl.LightningModule):
             score_aligned,
             score_misaligned,
             mean_precision,
+        )
+
+    def _listwise_step(self, batch):
+        volumes, severities_angstrom = batch
+        batch_size, n_levels = severities_angstrom.shape
+        volumes = einops.rearrange(
+            volumes,
+            "b levels c d h w -> (b levels) c d h w",
+        )
+        scores, log_precisions = self(volumes)
+        scores = einops.rearrange(
+            scores,
+            "(b levels) 1 -> b levels",
+            b=batch_size,
+            levels=n_levels,
+        )
+        log_precisions = einops.rearrange(
+            log_precisions,
+            "(b levels) 1 -> b levels",
+            b=batch_size,
+            levels=n_levels,
+        )
+
+        ranking_loss, precision_reg = self.listwise_criterion(
+            scores,
+            log_precisions,
+            severities_angstrom,
+        )
+        total_loss = ranking_loss + precision_reg
+        return (
+            total_loss,
+            ranking_loss,
+            precision_reg,
+            batch_size,
+            scores[:, 0].mean(),
+            scores[:, -1].mean(),
+            log_precisions.exp().mean(),
         )
 
     def training_step(
