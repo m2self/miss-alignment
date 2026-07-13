@@ -5,7 +5,94 @@ import torch
 from unittest.mock import patch
 from warpylib import TiltSeries
 
-from miss_alignment.alignment.optimize_global import optimize_shifts
+from miss_alignment.alignment.optimize_global import (
+    angle_aware_shift_regularization,
+    optimize_shifts,
+)
+
+
+def test_angle_aware_regularization_separates_velocity_and_curvature():
+    angles = torch.tensor([-60.0, -30.0, 0.0, 30.0, 60.0])
+    linear = torch.arange(5, dtype=torch.float32)
+    zeros = torch.zeros(5)
+
+    smoothness = angle_aware_shift_regularization(
+        shifts_x=linear,
+        shifts_y=zeros,
+        angles=angles,
+        pixel_size=1.0,
+        smoothness_weight=1.0,
+    )
+    curvature = angle_aware_shift_regularization(
+        shifts_x=linear,
+        shifts_y=zeros,
+        angles=angles,
+        pixel_size=1.0,
+        curvature_weight=1.0,
+    )
+
+    assert smoothness.item() > 0
+    assert curvature.item() == pytest.approx(0.0, abs=1e-7)
+
+
+def test_angle_aware_regularization_handles_irregular_unsorted_angles():
+    angles = torch.tensor([45.0, -60.0, 0.0, 60.0, -20.0])
+    # A correction linear in angle has constant angle-normalized velocity even
+    # when acquisition order and angular gaps are irregular.
+    shifts_x = angles / 30.0
+    shifts_y = torch.zeros_like(shifts_x)
+
+    curvature = angle_aware_shift_regularization(
+        shifts_x=shifts_x,
+        shifts_y=shifts_y,
+        angles=angles,
+        pixel_size=1.0,
+        curvature_weight=1.0,
+    )
+
+    assert curvature.item() == pytest.approx(0.0, abs=1e-7)
+
+
+def test_angle_aware_regularization_is_expressed_in_pixel_units():
+    angles = torch.tensor([-30.0, 0.0, 30.0])
+    shifts_x = torch.tensor([0.0, 2.0, 4.0])
+    shifts_y = torch.zeros(3)
+
+    reference = angle_aware_shift_regularization(
+        shifts_x=shifts_x,
+        shifts_y=shifts_y,
+        angles=angles,
+        pixel_size=1.0,
+        smoothness_weight=1.0,
+    )
+    rescaled = angle_aware_shift_regularization(
+        shifts_x=shifts_x * 2,
+        shifts_y=shifts_y,
+        angles=angles,
+        pixel_size=2.0,
+        smoothness_weight=1.0,
+    )
+
+    torch.testing.assert_close(reference, rescaled)
+
+
+def test_angle_aware_regularization_backpropagates_to_corrections():
+    shifts_x = torch.tensor([0.0, 1.0, 4.0], requires_grad=True)
+    shifts_y = torch.zeros(3, requires_grad=True)
+    penalty = angle_aware_shift_regularization(
+        shifts_x=shifts_x,
+        shifts_y=shifts_y,
+        angles=torch.tensor([-30.0, 0.0, 30.0]),
+        pixel_size=1.0,
+        smoothness_weight=0.5,
+        curvature_weight=1.0,
+    )
+
+    penalty.backward()
+
+    assert shifts_x.grad is not None
+    assert shifts_x.grad.abs().sum() > 0
+    assert shifts_y.grad is not None
 
 
 def test_optimize_shifts_raises_on_nan_in_global_shifts():

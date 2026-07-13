@@ -58,6 +58,8 @@ def run_alignment_parallel(
     apply_ctf: bool,
     downsample: int,
     devices_list: list[int],
+    smoothness_weight: float = 0.0,
+    curvature_weight: float = 0.0,
 ) -> dict[str, float]:
     """Run a job in parallel over a single or multiple GPUs. If no volume_splits are
     given the search is parallelized by splitting the angular search. If volume_splits
@@ -91,6 +93,8 @@ def run_alignment_parallel(
             "batch_size": batch_size,
             "apply_ctf": apply_ctf,
             "downsample": downsample,
+            "smoothness_weight": smoothness_weight,
+            "curvature_weight": curvature_weight,
         }
         for tilt_series in tilt_series_list
     ]

@@ -4,10 +4,12 @@ general:
   apply_ctf: False                # leave False; enabling CTF doubles processing time with no benefit to alignment
   iteration_settings:             # defines all iterations to run (length determines number of iterations)
     # alignment modes: "global" (single pass), "anchoring" (iterative), "spline" (coarse-to-fine)
-    - { downsample: 3, alignment: anchoring }
-    - { downsample: 2, alignment: anchoring }
-    - { downsample: 1, alignment: global }
-    - { downsample: 1, alignment: global }
+    # Smoothness/curvature weights act on correction increments in pixel units.
+    # They are strongest for coarse alignment and taper during fine refinement.
+    - { downsample: 3, alignment: anchoring, smoothness_weight: 0.005, curvature_weight: 0.01 }
+    - { downsample: 2, alignment: anchoring, smoothness_weight: 0.002, curvature_weight: 0.005 }
+    - { downsample: 1, alignment: global, smoothness_weight: 0.001, curvature_weight: 0.002 }
+    - { downsample: 1, alignment: global, smoothness_weight: 0.0005, curvature_weight: 0.001 }
     - { downsample: 1, alignment: [3, 3] }  # local refinement with a 3x3 image warping grid
     - { downsample: 1, alignment: [3, 3] }
     - { downsample: 1, alignment: [3, 3] }
@@ -49,3 +51,6 @@ tilt_series_alignment:
   patch_size: 96      # same as training patch size
   patch_overlap: 0.1  # tolerated overlap between patches used for optimizing the alignment
   batch_size: 32      # amount of patches simultaneously reconstructed in memory -> the more the merrier
+  # Fallbacks for iterations that do not specify their own weights. Zero disables.
+  smoothness_weight: 0.0
+  curvature_weight: 0.0

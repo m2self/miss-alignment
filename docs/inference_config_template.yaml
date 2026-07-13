@@ -7,10 +7,10 @@ general:
   apply_ctf: False                        # leave False; enabling CTF doubles processing time
   iteration_settings:                    # length must not exceed the models available in the run
     # alignment modes: "global" (single pass), "anchoring" (iterative), "spline" (coarse-to-fine)
-    - { downsample: 3, alignment: anchoring }
-    - { downsample: 2, alignment: anchoring }
-    - { downsample: 1, alignment: global }
-    - { downsample: 1, alignment: global }
+    - { downsample: 3, alignment: anchoring, smoothness_weight: 0.005, curvature_weight: 0.01 }
+    - { downsample: 2, alignment: anchoring, smoothness_weight: 0.002, curvature_weight: 0.005 }
+    - { downsample: 1, alignment: global, smoothness_weight: 0.001, curvature_weight: 0.002 }
+    - { downsample: 1, alignment: global, smoothness_weight: 0.0005, curvature_weight: 0.001 }
     - { downsample: 1, alignment: [3, 3] }  # local refinement with a 3x3 image warping grid
     - { downsample: 1, alignment: [3, 3] }
     - { downsample: 1, alignment: [3, 3] }
@@ -21,3 +21,5 @@ tilt_series_alignment:
   patch_size: 96      # same as training patch size
   patch_overlap: 0.1  # tolerated overlap between patches used for optimizing the alignment
   batch_size: 32      # amount of patches simultaneously reconstructed in memory
+  smoothness_weight: 0.0  # fallback; zero disables first-order regularization
+  curvature_weight: 0.0   # fallback; zero disables second-order regularization

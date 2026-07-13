@@ -485,6 +485,14 @@ def train_miss_align(
             apply_ctf=general_config["apply_ctf"],
             downsample=iteration_settings["downsample"],
             devices_list=devices_alignment,
+            smoothness_weight=iteration_settings.get(
+                "smoothness_weight",
+                alignment_config.get("smoothness_weight", 0.0),
+            ),
+            curvature_weight=iteration_settings.get(
+                "curvature_weight",
+                alignment_config.get("curvature_weight", 0.0),
+            ),
         )
 
         # make copies of the xml files and model after alignment

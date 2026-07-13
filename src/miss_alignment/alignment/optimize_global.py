@@ -23,6 +23,63 @@ class AlignmentNanError(Exception):
     pass
 
 
+def angle_aware_shift_regularization(
+    shifts_x: torch.Tensor,
+    shifts_y: torch.Tensor,
+    angles: torch.Tensor,
+    pixel_size: float,
+    smoothness_weight: float = 0.0,
+    curvature_weight: float = 0.0,
+) -> torch.Tensor:
+    """Penalize abrupt changes in per-tilt alignment corrections.
+
+    Corrections are sorted by tilt angle, converted from Angstroms to pixels,
+    and differentiated using the actual angular gaps.  Gaps are normalized by
+    their median, so the weights retain an intuitive scale for a typical tilt
+    step while remaining valid for irregular acquisition schedules.
+
+    The first-order term discourages jumps between adjacent tilts.  The
+    second-order term discourages changes in that velocity while still allowing
+    a smooth drift trajectory.
+    """
+    if smoothness_weight < 0 or curvature_weight < 0:
+        raise ValueError("Alignment regularization weights must be non-negative")
+    if pixel_size <= 0:
+        raise ValueError("pixel_size must be greater than zero")
+    if not (shifts_x.ndim == shifts_y.ndim == angles.ndim == 1):
+        raise ValueError("Shifts and angles must be one-dimensional tensors")
+    if not (shifts_x.shape == shifts_y.shape == angles.shape):
+        raise ValueError("Shifts and angles must have matching shapes")
+
+    zero = (shifts_x.sum() + shifts_y.sum()) * 0.0
+    if angles.numel() < 2 or (smoothness_weight == 0 and curvature_weight == 0):
+        return zero
+
+    sorted_indices = torch.argsort(angles)
+    sorted_angles = angles[sorted_indices]
+    angular_gaps = torch.diff(sorted_angles).abs()
+    if torch.any(angular_gaps <= 0):
+        raise ValueError("Tilt angles must be unique for angle-aware regularization")
+
+    nominal_gap = angular_gaps.median()
+    normalized_gaps = angular_gaps / nominal_gap
+    corrections = torch.stack(
+        [shifts_y[sorted_indices], shifts_x[sorted_indices]], dim=-1
+    ) / pixel_size
+    velocity = torch.diff(corrections, dim=0) / normalized_gaps[:, None]
+
+    penalty = zero
+    if smoothness_weight > 0:
+        penalty = penalty + smoothness_weight * velocity.square().mean()
+
+    if curvature_weight > 0 and angles.numel() >= 3:
+        midpoint_gaps = 0.5 * (normalized_gaps[:-1] + normalized_gaps[1:])
+        curvature = torch.diff(velocity, dim=0) / midpoint_gaps[:, None]
+        penalty = penalty + curvature_weight * curvature.square().mean()
+
+    return penalty
+
+
 def optimize_shifts(
     model: MissAlignment,
     tilt_series: TiltSeries,
@@ -35,6 +92,8 @@ def optimize_shifts(
     apply_ctf: bool = True,
     device: str | torch.device = "cpu",
     max_retries: int = 3,
+    smoothness_weight: float = 0.0,
+    curvature_weight: float = 0.0,
 ):
     """Find shifts to optimize model score.
 
@@ -65,12 +124,21 @@ def optimize_shifts(
         Device to run optimization on.
     max_retries : int
         Maximum number of retry attempts if NaN is encountered.
+    smoothness_weight : float
+        Weight of the first-order angle-aware correction penalty. Only used for
+        ``setting="global"``. Default 0 disables it.
+    curvature_weight : float
+        Weight of the second-order angle-aware correction penalty. Only used for
+        ``setting="global"``. Default 0 disables it.
 
     Returns
     -------
     tuple[TiltSeries, list[float]]
         Optimized tilt series and list of loss values.
     """
+    if smoothness_weight < 0 or curvature_weight < 0:
+        raise ValueError("Alignment regularization weights must be non-negative")
+
     # Store original tilt series state in case all retries fail
     original_tilt_axis_offset_y = tilt_series.tilt_axis_offset_y.clone()
     original_tilt_axis_offset_x = tilt_series.tilt_axis_offset_x.clone()
@@ -152,6 +220,8 @@ def optimize_shifts(
                 apply_ctf=apply_ctf,
                 device=device,
                 original_precision=original_precision,
+                smoothness_weight=smoothness_weight,
+                curvature_weight=curvature_weight,
             )
         except AlignmentNanError:
             retries_left -= 1
@@ -250,6 +320,8 @@ def _optimize_shifts_inner(
     apply_ctf: bool,
     device: str | torch.device,
     original_precision: str,
+    smoothness_weight: float,
+    curvature_weight: float,
 ):
     """Inner optimization function that can raise AlignmentNanError.
 
@@ -435,13 +507,30 @@ def _optimize_shifts_inner(
             )
         avg_score = total_weighted_score / total_precision
 
+        regularization = torch.zeros((), device=device)
+        if setting == "global":
+            regularization = angle_aware_shift_regularization(
+                shifts_x=shifts_x,
+                shifts_y=shifts_y,
+                angles=tilt_series.angles,
+                pixel_size=pixel_size,
+                smoothness_weight=smoothness_weight,
+                curvature_weight=curvature_weight,
+            )
+            if regularization.requires_grad and (
+                smoothness_weight > 0 or curvature_weight > 0
+            ):
+                regularization.backward()
+
+        total_loss = avg_score + regularization.detach().item()
+
         # Check if loss is NaN and raise error
-        if math.isnan(avg_score):
+        if math.isnan(total_loss):
             raise AlignmentNanError("Loss value is NaN")
 
-        loss_values.append(avg_score)
+        loss_values.append(total_loss)
 
-        return avg_score
+        return total_loss
 
     n_iters = 1  # 5 iterations should give convergence
     for x in range(n_iters):

@@ -329,6 +329,8 @@ def optimize_shifts_coarse_to_fine(
     apply_ctf: bool = True,
     device: str | torch.device = "cpu",
     n_control_points: int = 7,
+    smoothness_weight: float = 0.0,
+    curvature_weight: float = 0.0,
 ):
     """Two-phase optimization: smooth spline followed by per-tilt fine adjustment.
 
@@ -357,6 +359,10 @@ def optimize_shifts_coarse_to_fine(
         Device to run optimization on.
     n_control_points : int
         Number of spline control points for coarse phase.
+    smoothness_weight : float
+        First-order regularization weight for the per-tilt fine phase.
+    curvature_weight : float
+        Second-order regularization weight for the per-tilt fine phase.
 
     Returns
     -------
@@ -395,6 +401,8 @@ def optimize_shifts_coarse_to_fine(
         batch_size=batch_size,
         apply_ctf=apply_ctf,
         device=device,
+        smoothness_weight=smoothness_weight,
+        curvature_weight=curvature_weight,
     )
     all_loss_values.extend(loss_values)
     print(f"  Per-tilt loss: {loss_values[0]:.4f} -> {loss_values[-1]:.4f}")

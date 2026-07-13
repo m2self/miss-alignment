@@ -192,6 +192,8 @@ def optimize_shifts_iterative(
     apply_ctf: bool = True,
     device: str | torch.device = "cpu",
     initial_reliable_fraction: float = 1 / 2,
+    smoothness_weight: float = 0.0,
+    curvature_weight: float = 0.0,
 ) -> tuple[TiltSeries, list[float]]:
     """Iterative anchored optimization for global shifts.
 
@@ -220,6 +222,10 @@ def optimize_shifts_iterative(
         Device to run optimization on.
     initial_reliable_fraction : float
         Initial fraction of tilts to consider reliable (0 to 1). Default 1/2.
+    smoothness_weight : float
+        Weight of the first-order angle-aware correction penalty.
+    curvature_weight : float
+        Weight of the second-order angle-aware correction penalty.
 
     Returns
     -------
@@ -239,6 +245,8 @@ def optimize_shifts_iterative(
             batch_size=batch_size,
             apply_ctf=apply_ctf,
             device=device,
+            smoothness_weight=smoothness_weight,
+            curvature_weight=curvature_weight,
         )
 
     return run_iterative_anchoring(
