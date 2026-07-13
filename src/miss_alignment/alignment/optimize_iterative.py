@@ -192,6 +192,7 @@ def optimize_shifts_iterative(
     apply_ctf: bool = True,
     device: str | torch.device = "cpu",
     initial_reliable_fraction: float = 1 / 2,
+    confidence_temperature: float = 1.0,
 ) -> tuple[TiltSeries, list[float]]:
     """Iterative anchored optimization for global shifts.
 
@@ -220,6 +221,8 @@ def optimize_shifts_iterative(
         Device to run optimization on.
     initial_reliable_fraction : float
         Initial fraction of tilts to consider reliable (0 to 1). Default 1/2.
+    confidence_temperature : float
+        Softmax temperature used when freezing spatial confidence weights.
 
     Returns
     -------
@@ -239,6 +242,7 @@ def optimize_shifts_iterative(
             batch_size=batch_size,
             apply_ctf=apply_ctf,
             device=device,
+            confidence_temperature=confidence_temperature,
         )
 
     return run_iterative_anchoring(

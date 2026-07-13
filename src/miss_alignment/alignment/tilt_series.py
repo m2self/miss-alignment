@@ -128,6 +128,7 @@ def evaluate_tilt_series(
     device: str = "cpu",
     initial_reliable_fraction: float = 1 / 2,
     n_control_points: int = 7,
+    confidence_temperature: float = 1.0,
 ) -> tuple[Path, list[float]]:
     """Evaluate and optimize tilt series alignment using trained model.
 
@@ -162,6 +163,8 @@ def evaluate_tilt_series(
         Initial reliable fraction for "anchoring" setting.
     n_control_points : int
         Number of spline control points for "spline" setting.
+    confidence_temperature : float
+        Softmax temperature for frozen spatial confidence weights.
 
     Returns
     -------
@@ -219,6 +222,7 @@ def evaluate_tilt_series(
             apply_ctf=apply_ctf,
             device=device,
             initial_reliable_fraction=initial_reliable_fraction,
+            confidence_temperature=confidence_temperature,
         )
     elif setting == "spline":
         # Coarse-to-fine: smooth spline followed by per-tilt adjustment
@@ -233,6 +237,7 @@ def evaluate_tilt_series(
             apply_ctf=apply_ctf,
             device=device,
             n_control_points=n_control_points,
+            confidence_temperature=confidence_temperature,
         )
     else:
         # "global" or tuple settings for 2D/3D warping
@@ -247,6 +252,7 @@ def evaluate_tilt_series(
             batch_size=batch_size,
             apply_ctf=apply_ctf,
             device=device,
+            confidence_temperature=confidence_temperature,
         )
 
     # write all necessary output

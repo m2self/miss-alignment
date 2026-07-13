@@ -12,7 +12,10 @@ from warpylib import TiltSeries
 
 from miss_alignment.models import MissAlignment
 
-from .objective import backward_confidence_weighted_mean
+from .objective import (
+    evaluate_fixed_confidence_objective,
+    freeze_confidence_weights,
+)
 from .optimize_global import AlignmentNanError, optimize_shifts
 
 
@@ -85,6 +88,7 @@ def optimize_shifts_spline(
     device: str | torch.device = "cpu",
     n_control_points: int = 7,
     max_retries: int = 3,
+    confidence_temperature: float = 1.0,
 ):
     """Optimize shifts using a smooth spline parameterization.
 
@@ -117,6 +121,8 @@ def optimize_shifts_spline(
         Default 7 gives smooth corrections.
     max_retries : int
         Maximum number of retry attempts if NaN is encountered.
+    confidence_temperature : float
+        Softmax temperature used when freezing spatial confidence weights.
 
     Returns
     -------
@@ -142,6 +148,7 @@ def optimize_shifts_spline(
                 apply_ctf=apply_ctf,
                 device=device,
                 n_control_points=n_control_points,
+                confidence_temperature=confidence_temperature,
             )
         except AlignmentNanError:
             retries_left -= 1
@@ -170,6 +177,7 @@ def _optimize_shifts_spline_inner(
     apply_ctf: bool,
     device: str | torch.device,
     n_control_points: int,
+    confidence_temperature: float,
 ):
     """Inner spline optimization function that can raise AlignmentNanError.
 
@@ -218,6 +226,34 @@ def _optimize_shifts_spline_inner(
     # Determine device type for autocast
     device_type = "cuda" if str(device).startswith("cuda") else "cpu"
 
+    batches = int(math.ceil(positions.shape[0] / batch_size))
+    position_batches = [
+        positions[b * batch_size : (b + 1) * batch_size] for b in range(batches)
+    ]
+
+    def evaluate_batch(batch_positions):
+        subvolumes = tilt_series.reconstruct_subvolumes_single(
+            tilt_data=images,
+            coords=batch_positions.to(device),
+            pixel_size=pixel_size,
+            size=patch_size,
+            apply_ctf=apply_ctf,
+            oversampling=2.0,
+        )
+
+        mean = einops.reduce(subvolumes, "n d h w -> n 1 1 1", reduction="mean")
+        std = torch.std(subvolumes, dim=(-3, -2, -1), keepdim=True)
+        subvolumes = (subvolumes - mean) / std.clamp(min=1e-6)
+        subvolumes = einops.rearrange(subvolumes, "b d h w -> b 1 d h w")
+        return model(subvolumes)
+
+    with torch.amp.autocast(device_type=device_type, enabled=False):
+        frozen_weights = freeze_confidence_weights(
+            batches=position_batches,
+            evaluate_batch=evaluate_batch,
+            temperature=confidence_temperature,
+        )
+
     def closure():
         alignment_optimizer.zero_grad()
 
@@ -238,34 +274,12 @@ def _optimize_shifts_spline_inner(
         tilt_series.tilt_axis_offset_x = initial_offset_x + shift_deltas_x
         tilt_series.tilt_axis_offset_y = initial_offset_y + shift_deltas_y
 
-        batches = int(math.ceil(positions.shape[0] / batch_size))
-        position_batches = [
-            positions[b * batch_size : (b + 1) * batch_size]
-            for b in range(batches)
-        ]
-
         # Disable autocast to ensure full precision during optimization
         with torch.amp.autocast(device_type=device_type, enabled=False):
-            def evaluate_batch(batch_positions):
-                subvolumes = tilt_series.reconstruct_subvolumes_single(
-                    tilt_data=images,
-                    coords=batch_positions.to(device),
-                    pixel_size=pixel_size,
-                    size=patch_size,
-                    apply_ctf=apply_ctf,
-                    oversampling=2.0,
-                )
-
-                mean = einops.reduce(subvolumes, "n d h w -> n 1 1 1", reduction="mean")
-                std = torch.std(subvolumes, dim=(-3, -2, -1), keepdim=True)
-                subvolumes = (subvolumes - mean) / std.clamp(min=1e-6)
-                subvolumes = einops.rearrange(subvolumes, "b d h w -> b 1 d h w")
-
-                return model(subvolumes)
-
-            avg_score = backward_confidence_weighted_mean(
+            avg_score = evaluate_fixed_confidence_objective(
                 batches=position_batches,
                 evaluate_batch=evaluate_batch,
+                weight_batches=frozen_weights,
             )
 
         # Check if loss is NaN and raise error
@@ -308,6 +322,7 @@ def optimize_shifts_coarse_to_fine(
     apply_ctf: bool = True,
     device: str | torch.device = "cpu",
     n_control_points: int = 7,
+    confidence_temperature: float = 1.0,
 ):
     """Two-phase optimization: smooth spline followed by per-tilt fine adjustment.
 
@@ -336,6 +351,8 @@ def optimize_shifts_coarse_to_fine(
         Device to run optimization on.
     n_control_points : int
         Number of spline control points for coarse phase.
+    confidence_temperature : float
+        Softmax temperature used for both optimization phases.
 
     Returns
     -------
@@ -357,6 +374,7 @@ def optimize_shifts_coarse_to_fine(
         apply_ctf=apply_ctf,
         device=device,
         n_control_points=n_control_points,
+        confidence_temperature=confidence_temperature,
     )
     all_loss_values.extend(loss_values)
     print(f"  Spline loss: {loss_values[0]:.4f} -> {loss_values[-1]:.4f}")
@@ -374,6 +392,7 @@ def optimize_shifts_coarse_to_fine(
         batch_size=batch_size,
         apply_ctf=apply_ctf,
         device=device,
+        confidence_temperature=confidence_temperature,
     )
     all_loss_values.extend(loss_values)
     print(f"  Per-tilt loss: {loss_values[0]:.4f} -> {loss_values[-1]:.4f}")

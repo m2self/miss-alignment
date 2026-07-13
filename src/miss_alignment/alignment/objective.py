@@ -1,82 +1,96 @@
 """Confidence-weighted alignment objectives.
 
-The alignment optimizer evaluates a tomogram in batches to keep the
-reconstruction graph small.  This module implements the paper's global
-confidence-weighted mean while still back-propagating one batch at a time.
+L-BFGS line search assumes that every closure evaluates one fixed scalar
+function.  Confidence therefore has to be frozen before ``optimizer.step``;
+recomputing it inside the closure would change the objective between line-search
+probes even if gradients through confidence were detached.
 """
 
 from collections.abc import Callable, Sequence
 
 import torch
 
+BatchEvaluator = Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
 
-def backward_confidence_weighted_mean(
+
+def freeze_confidence_weights(
     batches: Sequence[torch.Tensor],
-    evaluate_batch: Callable[
-        [torch.Tensor], tuple[torch.Tensor, torch.Tensor]
-    ],
-) -> float:
-    """Evaluate and back-propagate a global confidence-weighted mean.
+    evaluate_batch: BatchEvaluator,
+    temperature: float = 1.0,
+) -> tuple[torch.Tensor, ...]:
+    """Compute one globally normalized, detached weight per sub-volume.
 
-    Confidence is treated as a detached attention weight.  A first, no-gradient
-    pass records one weight per sub-volume and the global denominator.  A second
-    pass reconstructs each batch with gradients enabled and back-propagates its
-    normalized contribution immediately.  The two-pass evaluation avoids
-    retaining every reconstruction graph in memory and ensures that the loss
-    reported to L-BFGS has the same normalization as the accumulated gradient.
-
-    Parameters
-    ----------
-    batches : sequence of torch.Tensor
-        Reusable batch descriptors, normally batches of reconstruction positions.
-    evaluate_batch : callable
-        Function returning ``(scores, log_precisions)`` for one batch.
-
-    Returns
-    -------
-    float
-        The global confidence-weighted mean score.
+    The stable softmax is equivalent to normalizing ``exp(log_precision)`` at
+    temperature 1, while avoiding overflow for large logits.  Returned batches
+    preserve the input partitioning but together sum to one.
     """
     if not batches:
         raise ValueError("At least one batch is required to evaluate alignment")
+    if temperature <= 0:
+        raise ValueError("confidence temperature must be greater than zero")
 
-    precision_batches = []
+    logits = []
+    batch_sizes = []
     with torch.no_grad():
         for batch in batches:
             scores, log_precisions = evaluate_batch(batch)
             scores = scores.reshape(-1)
-            precisions = log_precisions.reshape(-1).exp()
-            if scores.shape != precisions.shape:
+            log_precisions = log_precisions.reshape(-1)
+            if scores.shape != log_precisions.shape:
                 raise ValueError(
                     "Scores and log-precisions must contain the same number "
                     "of elements"
                 )
-            precision_batches.append(precisions.detach())
+            if not torch.isfinite(log_precisions).all():
+                raise ValueError("Log-precisions must be finite")
+            logits.append(log_precisions.detach())
+            batch_sizes.append(log_precisions.numel())
 
-    total_precision = torch.stack(
-        [precisions.sum() for precisions in precision_batches]
-    ).sum()
-    if not torch.isfinite(total_precision) or total_precision <= 0:
-        raise ValueError(
-            f"Total precision must be finite and positive, got "
-            f"{total_precision.item()}"
-        )
+    all_logits = torch.cat(logits) / temperature
+    all_weights = torch.softmax(all_logits, dim=0)
+    return tuple(all_weights.split(batch_sizes))
 
-    total_weighted_score = torch.zeros_like(total_precision)
-    for batch, precisions in zip(batches, precision_batches):
+
+def evaluate_fixed_confidence_objective(
+    batches: Sequence[torch.Tensor],
+    evaluate_batch: BatchEvaluator,
+    weight_batches: Sequence[torch.Tensor],
+    *,
+    backward: bool = True,
+) -> float:
+    """Evaluate a fixed confidence-weighted score batch by batch.
+
+    Graphs are released after each optional backward pass, so memory use remains
+    bounded by one reconstruction batch.  Because weights are fixed and globally
+    normalized, the reported scalar and accumulated gradient are the exact same
+    objective and are independent of batch partitioning.
+    """
+    if len(batches) != len(weight_batches) or not batches:
+        raise ValueError("Batches and confidence weights must be non-empty and align")
+
+    total_weight = torch.stack([weights.sum() for weights in weight_batches]).sum()
+    if not torch.isfinite(total_weight) or not torch.isclose(
+        total_weight,
+        torch.ones_like(total_weight),
+        atol=1e-6,
+        rtol=1e-6,
+    ):
+        raise ValueError("Frozen confidence weights must be finite and sum to one")
+
+    objective = torch.zeros_like(total_weight)
+    for batch, weights in zip(batches, weight_batches):
         scores, _ = evaluate_batch(batch)
         scores = scores.reshape(-1)
-        if scores.shape != precisions.shape:
+        if scores.shape != weights.shape:
             raise ValueError(
-                "Scores and cached precisions must contain the same number "
-                "of elements"
+                "Scores and frozen weights must contain the same number of elements"
             )
 
-        weighted_score = (scores * precisions).sum()
-        (weighted_score / total_precision).backward()
-        total_weighted_score += weighted_score.detach()
+        batch_objective = (scores * weights).sum()
+        if backward:
+            batch_objective.backward()
+        objective += batch_objective.detach()
 
-    objective = total_weighted_score / total_precision
     if not torch.isfinite(objective):
         raise ValueError(f"Alignment objective must be finite, got {objective.item()}")
     return objective.item()

@@ -15,7 +15,10 @@ from torch_affine_utils.transforms_2d import R
 
 from miss_alignment.models import MissAlignment
 from miss_alignment.alignment.utils import project_volume_shift_to_image_alignment
-from miss_alignment.alignment.objective import backward_confidence_weighted_mean
+from miss_alignment.alignment.objective import (
+    evaluate_fixed_confidence_objective,
+    freeze_confidence_weights,
+)
 
 
 class AlignmentNanError(Exception):
@@ -36,6 +39,7 @@ def optimize_shifts(
     apply_ctf: bool = True,
     device: str | torch.device = "cpu",
     max_retries: int = 3,
+    confidence_temperature: float = 1.0,
 ):
     """Find shifts to optimize model score.
 
@@ -66,6 +70,8 @@ def optimize_shifts(
         Device to run optimization on.
     max_retries : int
         Maximum number of retry attempts if NaN is encountered.
+    confidence_temperature : float
+        Softmax temperature used when freezing spatial confidence weights.
 
     Returns
     -------
@@ -153,6 +159,7 @@ def optimize_shifts(
                 apply_ctf=apply_ctf,
                 device=device,
                 original_precision=original_precision,
+                confidence_temperature=confidence_temperature,
             )
         except AlignmentNanError:
             retries_left -= 1
@@ -251,6 +258,7 @@ def _optimize_shifts_inner(
     apply_ctf: bool,
     device: str | torch.device,
     original_precision: str,
+    confidence_temperature: float,
 ):
     """Inner optimization function that can raise AlignmentNanError.
 
@@ -345,6 +353,37 @@ def _optimize_shifts_inner(
     # Determine device type for autocast
     device_type = "cuda" if str(device).startswith("cuda") else "cpu"
 
+    batches = int(math.ceil(positions.shape[0] / batch_size))
+    position_batches = [
+        positions[b * batch_size : (b + 1) * batch_size] for b in range(batches)
+    ]
+
+    def evaluate_batch(batch_positions):
+        subvolumes = tilt_series.reconstruct_subvolumes_single(
+            tilt_data=images,
+            coords=batch_positions.to(device),
+            pixel_size=pixel_size,
+            size=patch_size,
+            apply_ctf=apply_ctf,
+            oversampling=2.0,
+        )
+
+        mean = einops.reduce(subvolumes, "n d h w -> n 1 1 1", reduction="mean")
+        std = torch.std(subvolumes, dim=(-3, -2, -1), keepdim=True)
+        subvolumes = (subvolumes - mean) / std.clamp(min=1e-6)
+        subvolumes = einops.rearrange(subvolumes, "b d h w -> b 1 d h w")
+        return model(subvolumes)
+
+    # IRLS-style outer step: freeze one globally normalized attention map at
+    # the current alignment. Every Strong-Wolfe closure below then evaluates
+    # exactly the same scalar function.
+    with torch.amp.autocast(device_type=device_type, enabled=False):
+        frozen_weights = freeze_confidence_weights(
+            batches=position_batches,
+            evaluate_batch=evaluate_batch,
+            temperature=confidence_temperature,
+        )
+
     def closure():
         alignment_optimizer.zero_grad()
 
@@ -373,39 +412,12 @@ def _optimize_shifts_inner(
             tilt_series.tilt_axis_offset_y = initial_tilt_axis_offset_y + shifts_y
             tilt_series.tilt_axis_offset_x = initial_tilt_axis_offset_x + shifts_x
 
-        batches = int(math.ceil(positions.shape[0] / batch_size))
-        position_batches = [
-            positions[b * batch_size : (b + 1) * batch_size]
-            for b in range(batches)
-        ]
-
         # Disable autocast to ensure full precision during optimization
         with torch.amp.autocast(device_type=device_type, enabled=False):
-            def evaluate_batch(batch_positions):
-                # reconstruct subvolumes for this batch
-                subvolumes = tilt_series.reconstruct_subvolumes_single(
-                    tilt_data=images,
-                    coords=batch_positions.to(device),
-                    pixel_size=pixel_size,
-                    size=patch_size,
-                    apply_ctf=apply_ctf,
-                    oversampling=2.0,
-                )
-
-                # ensure normalization per subvolume
-                mean = einops.reduce(subvolumes, "n d h w -> n 1 1 1", reduction="mean")
-                std = torch.std(subvolumes, dim=(-3, -2, -1), keepdim=True)
-                subvolumes = (subvolumes - mean) / std.clamp(min=1e-6)
-
-                # change channel to batch dimension
-                subvolumes = einops.rearrange(subvolumes, "b d h w -> b 1 d h w")
-
-                # Get score and precision for this batch
-                return model(subvolumes)
-
-            avg_score = backward_confidence_weighted_mean(
+            avg_score = evaluate_fixed_confidence_objective(
                 batches=position_batches,
                 evaluate_batch=evaluate_batch,
+                weight_batches=frozen_weights,
             )
 
         # Check if loss is NaN and raise error

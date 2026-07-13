@@ -159,6 +159,9 @@ def infer_miss_align(
             apply_ctf=general_config["apply_ctf"],
             downsample=iteration_settings["downsample"],
             devices_list=devices_alignment,
+            confidence_temperature=alignment_config.get(
+                "confidence_temperature", 1.0
+            ),
         )
 
         # make copies of the xml files after alignment
