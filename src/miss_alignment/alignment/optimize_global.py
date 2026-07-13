@@ -15,6 +15,7 @@ from torch_affine_utils.transforms_2d import R
 
 from miss_alignment.models import MissAlignment
 from miss_alignment.alignment.utils import project_volume_shift_to_image_alignment
+from miss_alignment.alignment.objective import backward_confidence_weighted_mean
 
 
 class AlignmentNanError(Exception):
@@ -373,21 +374,14 @@ def _optimize_shifts_inner(
             tilt_series.tilt_axis_offset_x = initial_tilt_axis_offset_x + shifts_x
 
         batches = int(math.ceil(positions.shape[0] / batch_size))
-        total_samples = positions.shape[0]
-        total_weighted_score = 0.0
-        total_precision = 0.0
+        position_batches = [
+            positions[b * batch_size : (b + 1) * batch_size]
+            for b in range(batches)
+        ]
 
         # Disable autocast to ensure full precision during optimization
         with torch.amp.autocast(device_type=device_type, enabled=False):
-            # Use gradient accumulation: process each batch separately
-            for b in range(batches):
-                if b == batches - 1:
-                    batch_positions = positions[b * batch_size :]
-                else:
-                    batch_positions = positions[b * batch_size : (b + 1) * batch_size]
-
-                current_batch_size = batch_positions.shape[0]
-
+            def evaluate_batch(batch_positions):
                 # reconstruct subvolumes for this batch
                 subvolumes = tilt_series.reconstruct_subvolumes_single(
                     tilt_data=images,
@@ -407,33 +401,12 @@ def _optimize_shifts_inner(
                 subvolumes = einops.rearrange(subvolumes, "b d h w -> b 1 d h w")
 
                 # Get score and precision for this batch
-                batch_scores, batch_log_precisions = model(subvolumes)
+                return model(subvolumes)
 
-                batch_precisions = batch_log_precisions.exp().detach()
-
-                # Precision-weighted average score for this batch
-                batch_weighted_score = (batch_scores * batch_precisions).sum()
-                batch_precision_sum = batch_precisions.sum()
-
-                # Weight by batch size for proper gradient accumulation
-                weighted_loss = batch_weighted_score * (
-                    current_batch_size / total_samples
-                )
-
-                # Backward pass for this batch (gradients accumulate)
-                weighted_loss.backward()
-
-                # Accumulate for precision-weighted average
-                total_weighted_score += batch_weighted_score.item()
-                total_precision += batch_precision_sum.item()
-
-        # Precision-weighted average score
-        if total_precision <= 0:
-            raise ValueError(
-                f"Total precision is {total_precision}, which is <= 0. "
-                "This indicates a problem with the model precision outputs."
+            avg_score = backward_confidence_weighted_mean(
+                batches=position_batches,
+                evaluate_batch=evaluate_batch,
             )
-        avg_score = total_weighted_score / total_precision
 
         # Check if loss is NaN and raise error
         if math.isnan(avg_score):
@@ -441,7 +414,7 @@ def _optimize_shifts_inner(
 
         loss_values.append(avg_score)
 
-        return avg_score
+        return torch.tensor(avg_score, device=device)
 
     n_iters = 1  # 5 iterations should give convergence
     for x in range(n_iters):
