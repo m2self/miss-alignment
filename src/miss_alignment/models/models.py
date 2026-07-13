@@ -44,13 +44,42 @@ class TripletMarginRankingLoss(nn.Module):
         'none' | 'mean' | 'sum'. Default: 'mean'
     precision_reg_weight : float, optional
         Weight for precision regularization to prevent collapse. Default: 0.01
+    confidence_mode : str, optional
+        ``"legacy"`` preserves the unbounded precision objective. ``"bounded"``
+        uses a finite attention budget with coverage and entropy regularization.
     """
 
-    def __init__(self, margin=1.0, reduction="mean", precision_reg_weight=0.01):
+    def __init__(
+        self,
+        margin=1.0,
+        reduction="mean",
+        precision_reg_weight=0.01,
+        confidence_mode="bounded",
+        confidence_floor=0.05,
+        confidence_target=0.5,
+        confidence_coverage_weight=0.1,
+        confidence_entropy_weight=0.01,
+    ):
         super(TripletMarginRankingLoss, self).__init__()
+        if confidence_mode not in {"legacy", "bounded"}:
+            raise ValueError("confidence_mode must be 'legacy' or 'bounded'")
+        if not 0 <= confidence_floor < 1:
+            raise ValueError("confidence_floor must be in [0, 1)")
+        if not confidence_floor <= confidence_target <= 1:
+            raise ValueError(
+                "confidence_target must lie between confidence_floor and 1"
+            )
+        if confidence_coverage_weight < 0 or confidence_entropy_weight < 0:
+            raise ValueError("confidence regularization weights must be non-negative")
+
         self.margin = margin
         self.reduction = reduction
         self.precision_reg_weight = precision_reg_weight
+        self.confidence_mode = confidence_mode
+        self.confidence_floor = confidence_floor
+        self.confidence_target = confidence_target
+        self.confidence_coverage_weight = confidence_coverage_weight
+        self.confidence_entropy_weight = confidence_entropy_weight
 
     def forward(self, scores, log_precisions, triplet_indices):
         """
@@ -107,9 +136,25 @@ class TripletMarginRankingLoss(nn.Module):
         triplet_precision = all_precisions.prod(dim=-1).pow(1 / 3)  # geometric mean
         weighted_losses = triplet_losses * triplet_precision
 
-        # Precision regularization: penalize low precision to prevent collapse
-        # Using mean of log_precisions (equivalent to log of geometric mean)
-        precision_reg = -log_precisions.mean() * self.precision_reg_weight
+        if self.confidence_mode == "bounded":
+            # A finite attention budget removes both the zero-confidence collapse
+            # and the legacy objective's unbounded direction at zero hinge loss.
+            coverage_reg = self.confidence_coverage_weight * (
+                precisions.mean() - self.confidence_target
+            ).square()
+
+            unit_confidence = (precisions - self.confidence_floor) / (
+                1 - self.confidence_floor
+            )
+            unit_confidence = unit_confidence.clamp(1e-6, 1 - 1e-6)
+            entropy = -(
+                unit_confidence * unit_confidence.log()
+                + (1 - unit_confidence) * (1 - unit_confidence).log()
+            ).mean()
+            precision_reg = coverage_reg - self.confidence_entropy_weight * entropy
+        else:
+            # Backwards-compatible legacy regularizer.
+            precision_reg = -log_precisions.mean() * self.precision_reg_weight
 
         # Apply reduction to weighted losses
         if self.reduction == "mean":
@@ -133,6 +178,11 @@ class MissAlignment(pl.LightningModule):
         weight_decay: float = 0,
         margin: float = 0.5,
         precision_reg_weight: float = 0.01,
+        confidence_mode: str = "bounded",
+        confidence_floor: float = 0.05,
+        confidence_target: float = 0.5,
+        confidence_coverage_weight: float = 0.1,
+        confidence_entropy_weight: float = 0.01,
         # will be saved as a hyperparameter
         multistep_lr_scheduler: Optional[dict] = None,
         model_architecture: str = "default",
@@ -148,16 +198,30 @@ class MissAlignment(pl.LightningModule):
         self.warmup_steps = warmup_steps
 
         self.criterion = TripletMarginRankingLoss(
-            margin=margin, precision_reg_weight=precision_reg_weight
+            margin=margin,
+            precision_reg_weight=precision_reg_weight,
+            confidence_mode=confidence_mode,
+            confidence_floor=confidence_floor,
+            confidence_target=confidence_target,
+            confidence_coverage_weight=confidence_coverage_weight,
+            confidence_entropy_weight=confidence_entropy_weight,
         )
+
+        self.confidence_mode = confidence_mode
+        self.confidence_floor = confidence_floor
 
         model = model_map[model_architecture]
         self.net = model()
 
     def forward(self, image: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Forward pass returning score and log_precision."""
-        score, log_precision = self.net(image)
-        return score, log_precision
+        score, confidence_output = self.net(image)
+        if self.confidence_mode == "bounded":
+            confidence = self.confidence_floor + (
+                1 - self.confidence_floor
+            ) * torch.sigmoid(confidence_output)
+            confidence_output = confidence.log()
+        return score, confidence_output
 
     def _common_step(self, batch, batch_idx):
         # get the batch data
@@ -270,9 +334,9 @@ class MissAlignment(pl.LightningModule):
             sync_dist=True,
         )
 
-        # Log mean precision to monitor uncertainty learning
+        # Log mean confidence to monitor spatial-attention learning
         self.log(
-            name="mean_precision",
+            name="mean_confidence",
             value=mean_precision.item(),
             prog_bar=True,
             on_step=False,

@@ -19,6 +19,12 @@ model_training:
   model_architecture: 'default'
   model_checkpoint: null  # only used as initialization for iteration 0
   loss_margin: 0.5
+  # Bounded spatial attention. Use 'legacy' only for checkpoint comparisons.
+  confidence_mode: bounded
+  confidence_floor: 0.05          # every patch retains a small exploration weight
+  confidence_target: 0.5          # finite mean attention budget
+  confidence_coverage_weight: 0.1
+  confidence_entropy_weight: 0.01
   learning_rate: 1.0e-3
   # Set to zero to disable weight decay (i.e. the AdamW optimizer)
   weight_decay: 1.0e-4

@@ -54,7 +54,7 @@ class Compact3DConvNet(nn.Module):
         x = x.view(x.size(0), -1)  # Flatten: (batch_size, 64)
         x = self.features(x)  # Shared features: (batch_size, 32)
         score = self.score_head(x)  # (batch_size, 1)
-        log_precision = self.log_precision_head(x)  # (batch_size, 1)
+        log_precision = self.log_precision_head(x.detach())  # (batch_size, 1)
         return score, log_precision
 
 
@@ -95,7 +95,7 @@ class Compact3DConvNetGELU(nn.Module):
         x = self.conv(x)
         x = x.view(x.size(0), -1)  # Flatten: (batch_size, 32)
         score = self.score_head(x)  # (batch_size, 1)
-        log_precision = self.log_precision_head(x)  # (batch_size, 1)
+        log_precision = self.log_precision_head(x.detach())  # (batch_size, 1)
         return score, log_precision
 
 
@@ -136,7 +136,7 @@ class Compact3DConvNetSpread(nn.Module):
         x = self.conv(x)
         x = x.view(x.size(0), -1)  # Flatten: (batch_size, 32)
         score = self.score_head(x)  # (batch_size, 1)
-        log_precision = self.log_precision_head(x)  # (batch_size, 1)
+        log_precision = self.log_precision_head(x.detach())  # (batch_size, 1)
         return score, log_precision
 
 
@@ -177,7 +177,7 @@ class Compact3DConvNetWide(nn.Module):
         x = self.conv(x)
         x = x.view(x.size(0), -1)  # Flatten: (batch_size, 64)
         score = self.score_head(x)  # (batch_size, 1)
-        log_precision = self.log_precision_head(x)  # (batch_size, 1)
+        log_precision = self.log_precision_head(x.detach())  # (batch_size, 1)
         return score, log_precision
 
 
@@ -228,7 +228,7 @@ class Compact3DConvNetDeep(nn.Module):
         x = self.conv(x)
         x = x.view(x.size(0), -1)
         score = self.score_head(x)
-        log_precision = self.log_precision_head(x)
+        log_precision = self.log_precision_head(x.detach())
         return score, log_precision
 
 
@@ -360,5 +360,5 @@ class CompactResNet3D(nn.Module):
         x = x.view(x.size(0), -1)
 
         score = self.score_head(x)
-        log_precision = self.log_precision_head(x)
+        log_precision = self.log_precision_head(x.detach())
         return score, log_precision

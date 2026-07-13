@@ -233,6 +233,19 @@ def _training_worker(
         "warmup_steps": model_training_config["warmup_steps"],
         "multistep_lr_scheduler": model_training_config["multistep_lr_scheduler"],
         "model_architecture": model_training_config["model_architecture"],
+        "confidence_mode": model_training_config.get("confidence_mode", "bounded"),
+        "confidence_floor": float(
+            model_training_config.get("confidence_floor", 0.05)
+        ),
+        "confidence_target": float(
+            model_training_config.get("confidence_target", 0.5)
+        ),
+        "confidence_coverage_weight": float(
+            model_training_config.get("confidence_coverage_weight", 0.1)
+        ),
+        "confidence_entropy_weight": float(
+            model_training_config.get("confidence_entropy_weight", 0.01)
+        ),
     }
 
     if model_checkpoint is not None:
