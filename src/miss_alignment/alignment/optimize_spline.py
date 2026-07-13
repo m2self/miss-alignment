@@ -9,10 +9,12 @@ import math
 import einops
 import torch
 from warpylib import TiltSeries
+from torch_affine_utils.transforms_3d import Ry, Rz
 
 from miss_alignment.models import MissAlignment
 
 from .optimize_global import AlignmentNanError, optimize_shifts
+from .utils import remove_global_translation_gauge
 
 
 def evaluate_catmull_rom_spline(
@@ -207,6 +209,13 @@ def _optimize_shifts_spline_inner(
 
     parameters = [control_deltas_x, control_deltas_y]
 
+    r0 = Ry(-tilt_series.angles, zyx=True)
+    r1 = Rz(tilt_series.tilt_axis_angles, zyx=True)
+    projection_matrices = (r1 @ r0)[..., 1:3, :3]
+    projection_pseudoinverse = torch.linalg.pinv(
+        projection_matrices.reshape(-1, 3)
+    )
+
     alignment_optimizer = torch.optim.LBFGS(
         parameters,
         line_search_fn="strong_wolfe",
@@ -233,9 +242,14 @@ def _optimize_shifts_spline_inner(
             control_deltas_y, control_positions, angles.to(device)
         )
 
-        # Apply deltas to initial offsets
-        tilt_series.tilt_axis_offset_x = initial_offset_x + shift_deltas_x
-        tilt_series.tilt_axis_offset_y = initial_offset_y + shift_deltas_y
+        proposed_shifts = torch.stack([shift_deltas_y, shift_deltas_x], dim=-1)
+        gauge_fixed_shifts = remove_global_translation_gauge(
+            proposed_shifts,
+            projection_matrices,
+            projection_pseudoinverse,
+        )
+        tilt_series.tilt_axis_offset_y = initial_offset_y + gauge_fixed_shifts[:, 0]
+        tilt_series.tilt_axis_offset_x = initial_offset_x + gauge_fixed_shifts[:, 1]
 
         batches = int(math.ceil(positions.shape[0] / batch_size))
         total_samples = positions.shape[0]
@@ -309,8 +323,14 @@ def _optimize_shifts_spline_inner(
         shift_deltas_y = evaluate_catmull_rom_spline(
             control_deltas_y, control_positions, angles.to(device)
         )
-        tilt_series.tilt_axis_offset_x = initial_offset_x + shift_deltas_x
-        tilt_series.tilt_axis_offset_y = initial_offset_y + shift_deltas_y
+        proposed_shifts = torch.stack([shift_deltas_y, shift_deltas_x], dim=-1)
+        gauge_fixed_shifts = remove_global_translation_gauge(
+            proposed_shifts,
+            projection_matrices,
+            projection_pseudoinverse,
+        )
+        tilt_series.tilt_axis_offset_y = initial_offset_y + gauge_fixed_shifts[:, 0]
+        tilt_series.tilt_axis_offset_x = initial_offset_x + gauge_fixed_shifts[:, 1]
 
     tilt_series.to("cpu")
     model.to("cpu")

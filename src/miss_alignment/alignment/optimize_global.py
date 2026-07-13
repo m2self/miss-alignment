@@ -11,10 +11,9 @@ import torch
 from warpylib import TiltSeries
 from warpylib.cubic_grid import CubicGrid
 from torch_affine_utils.transforms_3d import Ry, Rz
-from torch_affine_utils.transforms_2d import R
 
 from miss_alignment.models import MissAlignment
-from miss_alignment.alignment.utils import project_volume_shift_to_image_alignment
+from miss_alignment.alignment.utils import remove_global_translation_gauge
 
 
 class AlignmentNanError(Exception):
@@ -272,11 +271,6 @@ def _optimize_shifts_inner(
         initial_tilt_axis_offset_y = tilt_series.tilt_axis_offset_y.clone()
         initial_tilt_axis_offset_x = tilt_series.tilt_axis_offset_x.clone()
 
-        # Find the index of the tilt closest to zero degrees for recentering
-        zero_tilt_idx = tilt_series.angles.abs().argmin()
-        initial_zero_tilt_shift_y = initial_tilt_axis_offset_y[zero_tilt_idx].clone()
-        initial_zero_tilt_shift_x = initial_tilt_axis_offset_x[zero_tilt_idx].clone()
-
         # create the alignment parameters
         shifts_y = torch.zeros_like(
             initial_tilt_axis_offset_x,
@@ -289,6 +283,13 @@ def _optimize_shifts_inner(
             device=device,
         )
         parameters = [shifts_y, shifts_x]
+
+        r0 = Ry(-tilt_series.angles, zyx=True)
+        r1 = Rz(tilt_series.tilt_axis_angles, zyx=True)
+        projection_matrices = (r1 @ r0)[..., 1:3, :3]
+        projection_pseudoinverse = torch.linalg.pinv(
+            projection_matrices.reshape(-1, 3)
+        )
     elif len(setting) == 2:  # TODO add case of starting from existent grid
         # movement grids - these should receive gradients
         grid_dims = [setting[0], setting[1], tilt_series.n_tilts]
@@ -369,8 +370,18 @@ def _optimize_shifts_inner(
 
         # update the alignments
         if setting == "global":
-            tilt_series.tilt_axis_offset_y = initial_tilt_axis_offset_y + shifts_y
-            tilt_series.tilt_axis_offset_x = initial_tilt_axis_offset_x + shifts_x
+            proposed_shifts = torch.stack([shifts_y, shifts_x], dim=-1)
+            gauge_fixed_shifts = remove_global_translation_gauge(
+                proposed_shifts,
+                projection_matrices,
+                projection_pseudoinverse,
+            )
+            tilt_series.tilt_axis_offset_y = (
+                initial_tilt_axis_offset_y + gauge_fixed_shifts[:, 0]
+            )
+            tilt_series.tilt_axis_offset_x = (
+                initial_tilt_axis_offset_x + gauge_fixed_shifts[:, 1]
+            )
 
         batches = int(math.ceil(positions.shape[0] / batch_size))
         total_samples = positions.shape[0]
@@ -448,50 +459,17 @@ def _optimize_shifts_inner(
         alignment_optimizer.step(closure)
 
     if setting == "global":
-        # remove gradients and finalize global shifts
-        tilt_series.tilt_axis_offset_y = initial_tilt_axis_offset_y + shifts_y.detach()
-        tilt_series.tilt_axis_offset_x = initial_tilt_axis_offset_x + shifts_x.detach()
-
-        # Recenter alignment: set the shift at zero tilt to match initial zero tilt
-        # Get the current shift at the zero tilt
-        current_zero_tilt_shift_y = tilt_series.tilt_axis_offset_y[zero_tilt_idx]
-        current_zero_tilt_shift_x = tilt_series.tilt_axis_offset_x[zero_tilt_idx]
-
-        # Calculate the difference from initial to current at zero tilt
-        delta_shift_y = current_zero_tilt_shift_y - initial_zero_tilt_shift_y
-        delta_shift_x = current_zero_tilt_shift_x - initial_zero_tilt_shift_x
-
-        delta_shift_2d = torch.tensor(
-            [delta_shift_y, delta_shift_x],
-            device=device,
-            dtype=tilt_series.angles.dtype,
+        gauge_fixed_shifts = remove_global_translation_gauge(
+            torch.stack([shifts_y.detach(), shifts_x.detach()], dim=-1),
+            projection_matrices,
+            projection_pseudoinverse,
         )
-        m_2d = R(tilt_series.tilt_axis_angles, yx=True)
-        m_2d = torch.linalg.inv(m_2d[zero_tilt_idx, :2, :2])
-        delta_shift_2d = m_2d @ einops.rearrange(delta_shift_2d, "x -> x 1")
-        delta_shift_y, delta_shift_x = delta_shift_2d[0], delta_shift_2d[1]
-
-        # Create a 3D shift tensor with z=0 (in ZYX order)
-        shift_3d = torch.tensor(
-            [0.0, delta_shift_y, delta_shift_x],
-            device=device,
-            dtype=tilt_series.angles.dtype,
+        tilt_series.tilt_axis_offset_y = (
+            initial_tilt_axis_offset_y + gauge_fixed_shifts[:, 0]
         )
-
-        # Compute projection matrices from tilt angles
-        r0 = Ry(-tilt_series.angles, zyx=True)
-        r1 = Rz(tilt_series.tilt_axis_angles, zyx=True)
-        rotation_matrices = r1 @ r0
-        projection_matrices = rotation_matrices[..., 1:3, :3]
-
-        # Project the 3D shift to 2D shifts for all tilts
-        shifts_2d = project_volume_shift_to_image_alignment(
-            shift_3d, projection_matrices
+        tilt_series.tilt_axis_offset_x = (
+            initial_tilt_axis_offset_x + gauge_fixed_shifts[:, 1]
         )
-
-        # Apply the correction: subtract the projected delta shift from all tilts
-        tilt_series.tilt_axis_offset_y -= shifts_2d[:, 0]
-        tilt_series.tilt_axis_offset_x -= shifts_2d[:, 1]
     elif len(setting) == 2:
         # remove gradients
         tilt_series.grid_movement_x.values = tilt_series.grid_movement_x.values.detach()
