@@ -22,6 +22,7 @@ from lightning.pytorch.strategies import DDPStrategy
 from miss_alignment.train import (
     _find_free_port,
     _resolve_start_checkpoint,
+    _resolve_shift_generation_config,
     _set_ddp_env,
 )
 from miss_alignment.utils import is_rank_zero, sync_start_iteration_xmls
@@ -171,6 +172,36 @@ def test_resolve_start_checkpoint_resume_falls_back(tmp_path):
 def test_resolve_start_checkpoint_resume_missing_returns_none(tmp_path):
     """Resuming with no checkpoint anywhere returns None (regression for #111)."""
     assert _resolve_start_checkpoint(3, tmp_path, None) is None
+
+
+def test_resolve_shift_generation_config_applies_iteration_overrides():
+    base = {
+        "trajectory_probability": 0.5,
+        "severity_min_scale": 1.0,
+        "severity_max_scale": 1.0,
+    }
+    iteration = {
+        "downsample": 2,
+        "alignment": "global",
+        "shift_generation": {
+            "severity_min_scale": 0.2,
+            "severity_max_scale": 0.6,
+        },
+    }
+
+    resolved = _resolve_shift_generation_config(base, iteration)
+
+    assert resolved == {
+        "trajectory_probability": 0.5,
+        "severity_min_scale": 0.2,
+        "severity_max_scale": 0.6,
+    }
+    assert base["severity_min_scale"] == 1.0
+
+
+def test_resolve_shift_generation_config_rejects_non_mapping_override():
+    with pytest.raises(ValueError, match="must be a mapping"):
+        _resolve_shift_generation_config({}, {"shift_generation": 0.5})
 
 
 def test_sync_start_iteration_xmls_iter0_backs_up(tmp_path):

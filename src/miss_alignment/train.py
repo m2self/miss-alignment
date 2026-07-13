@@ -105,6 +105,20 @@ def _resolve_start_checkpoint(
     return None
 
 
+def _resolve_shift_generation_config(
+    base_config: dict,
+    iteration_settings: dict,
+) -> dict:
+    """Merge optional per-iteration synthetic-shift curriculum settings."""
+    overrides = iteration_settings.get("shift_generation", {})
+    if not isinstance(overrides, dict):
+        raise ValueError(
+            "iteration_settings.shift_generation must be a mapping of "
+            "shift-generation options"
+        )
+    return {**base_config, **overrides}
+
+
 def _training_worker(
     rank: int,
     world_size: int,
@@ -241,9 +255,25 @@ def _training_worker(
         model = MissAlignment(**model_params)
 
     # Each GPU uses the full batch size (effective batch size scales with GPUs)
+    iteration_shift_generation_config = _resolve_shift_generation_config(
+        base_config=shift_generation_config,
+        iteration_settings=iteration_settings,
+    )
+    if rank == 0:
+        severity_min = iteration_shift_generation_config.get(
+            "severity_min_scale", 1.0
+        )
+        severity_max = iteration_shift_generation_config.get(
+            "severity_max_scale", 1.0
+        )
+        print(
+            "Synthetic-shift severity scale for this iteration: "
+            f"[{severity_min}, {severity_max}] (log-uniform)"
+        )
+
     with MissAlignmentDataModule(
         training_directory,
-        create_default_generator(**shift_generation_config),
+        create_default_generator(**iteration_shift_generation_config),
         reconstruction_accelerators=devices_reconstruction,
         n_training_devices=len(devices_training),
         batch_size=data_module_config["batch_size"],

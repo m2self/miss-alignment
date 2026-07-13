@@ -1,8 +1,10 @@
-import pytest
-import torch
+import math
 import random
 import warnings
 from unittest.mock import patch
+
+import pytest
+import torch
 
 # Import your modules (adjust import path as needed)
 from miss_alignment.data.shift_generation import (
@@ -17,6 +19,57 @@ from miss_alignment.data.shift_generation import (
     create_default_generator,
     project_shifts_3d_to_2d,
 )
+
+
+class ConstantShiftGenerator:
+    def __call__(self, num_points: int, device: str) -> torch.Tensor:
+        return torch.ones((num_points, 3), device=device)
+
+
+def test_shift_generator_applies_log_uniform_severity_scale():
+    generator = ShiftGenerator(
+        [ShiftConfig("constant", 1.0, ConstantShiftGenerator())],
+        severity_min_scale=0.25,
+        severity_max_scale=1.0,
+    )
+
+    with patch("random.uniform", return_value=math.log(0.5)):
+        shifts = generator(num_points=4)
+
+    torch.testing.assert_close(shifts, torch.full((4, 3), 0.5))
+
+
+def test_default_severity_does_not_consume_an_extra_random_draw():
+    generator = ShiftGenerator(
+        [ShiftConfig("constant", 1.0, ConstantShiftGenerator())]
+    )
+
+    with patch("random.uniform") as sample_scale:
+        shifts = generator(num_points=2)
+
+    sample_scale.assert_not_called()
+    torch.testing.assert_close(shifts, torch.ones((2, 3)))
+
+
+@pytest.mark.parametrize(
+    ("minimum", "maximum", "message"),
+    [
+        (0.0, 1.0, "greater than zero"),
+        (-1.0, 1.0, "greater than zero"),
+        (2.0, 1.0, "greater than or equal"),
+    ],
+)
+def test_shift_generator_rejects_invalid_severity_range(
+    minimum,
+    maximum,
+    message,
+):
+    with pytest.raises(ValueError, match=message):
+        ShiftGenerator(
+            [ShiftConfig("constant", 1.0, ConstantShiftGenerator())],
+            severity_min_scale=minimum,
+            severity_max_scale=maximum,
+        )
 
 
 class TestShiftConfig:

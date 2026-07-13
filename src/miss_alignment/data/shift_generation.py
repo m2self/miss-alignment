@@ -1,4 +1,5 @@
 import random
+import math
 import torch
 import einops
 import warnings
@@ -23,7 +24,11 @@ class ShiftGenerator:
     """Composable 3D shift generator."""
 
     def __init__(
-        self, shift_configs: List[ShiftConfig], ensure_at_least_one: bool = True
+        self,
+        shift_configs: List[ShiftConfig],
+        ensure_at_least_one: bool = True,
+        severity_min_scale: float = 1.0,
+        severity_max_scale: float = 1.0,
     ):
         """
         Initialize the shift generator.
@@ -34,9 +39,25 @@ class ShiftGenerator:
             List of shift configurations to apply
         ensure_at_least_one : bool
             If True, ensures at least one shift is applied when possible
+        severity_min_scale : float
+            Smallest multiplicative scale sampled for the combined shift.
+        severity_max_scale : float
+            Largest multiplicative scale sampled for the combined shift.
+            Scales are sampled log-uniformly so a wide range does not
+            over-represent the largest perturbations.
         """
+        if severity_min_scale <= 0:
+            raise ValueError("severity_min_scale must be greater than zero")
+        if severity_max_scale < severity_min_scale:
+            raise ValueError(
+                "severity_max_scale must be greater than or equal to "
+                "severity_min_scale"
+            )
+
         self.shift_configs = shift_configs
         self.ensure_at_least_one = ensure_at_least_one
+        self.severity_min_scale = severity_min_scale
+        self.severity_max_scale = severity_max_scale
 
         for config in self.shift_configs:
             if config.probability == 0.0:
@@ -65,7 +86,14 @@ class ShiftGenerator:
             shift_contribution = config.generator(num_points, device)
             shifts = shifts + shift_contribution
 
-        return shifts
+        if self.severity_min_scale == self.severity_max_scale:
+            return shifts * self.severity_min_scale
+
+        log_scale = random.uniform(
+            math.log(self.severity_min_scale),
+            math.log(self.severity_max_scale),
+        )
+        return shifts * math.exp(log_scale)
 
 
 def select_random_indices(
@@ -310,8 +338,15 @@ def create_default_generator(
     outlier_max_shift: float = 20.0,
     fracture_probability: float = 0.4,
     fracture_max_shift: float = 30.0,
+    severity_min_scale: float = 1.0,
+    severity_max_scale: float = 1.0,
 ) -> ShiftGenerator:
-    """Create a picklable shift generator."""
+    """Create a picklable shift generator.
+
+    ``severity_min_scale`` and ``severity_max_scale`` apply one shared,
+    log-uniform severity scale after composing the selected shift types.  Keeping
+    both at 1.0 reproduces the original sampling distribution.
+    """
 
     shift_configs = [
         ShiftConfig(
@@ -336,7 +371,12 @@ def create_default_generator(
         ),
     ]
 
-    return ShiftGenerator(shift_configs, ensure_at_least_one=True)
+    return ShiftGenerator(
+        shift_configs,
+        ensure_at_least_one=True,
+        severity_min_scale=severity_min_scale,
+        severity_max_scale=severity_max_scale,
+    )
 
 
 def project_shifts_3d_to_2d(
