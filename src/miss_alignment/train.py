@@ -1,4 +1,5 @@
 import logging
+import json
 import os
 import socket
 import warnings
@@ -25,6 +26,11 @@ from .models import MissAlignment, MAEarlyStopping, MAProgressBar
 from .alignment import run_alignment_parallel
 from .prepare_stacks import prepare_stacks_parallel
 from .preprocessing import run_cross_correlation_alignment_parallel
+from .validation import MacroConvergenceTracker, evaluate_recovery_checkpoints
+from .validation.recovery import (
+    median_alignment_update_angstrom,
+    snapshot_global_offsets,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +124,7 @@ def _training_worker(
     model_training_config: dict,
     data_module_config: dict,
     shift_generation_config: dict,
+    recovery_validation_config: dict,
     iteration_settings: dict,
     dataloaders_per_trainer: int,
     pool_size: int,
@@ -172,7 +179,7 @@ def _training_worker(
     checkpoint_callback = ModelCheckpoint(
         monitor="train_loss",
         mode="min",  # 'min' for loss, 'max' for accuracy
-        save_top_k=3,  # Keep 5 best checkpoints
+        save_top_k=int(recovery_validation_config.get("candidate_checkpoints", 3)),
         filename=str(iteration) + "_{epoch}--{step}--{train_loss:.3f}",
         save_on_train_epoch_end=True,
     )
@@ -261,6 +268,59 @@ def _training_worker(
     # Rank 0 publishes the best checkpoint at a known path for the main process.
     if trainer.is_global_zero:
         best_model_path = Path(trainer.checkpoint_callback.best_model_path)
+        if recovery_validation_config.get("enabled", False):
+            checkpoint_paths = sorted(
+                Path(path) for path in trainer.checkpoint_callback.best_k_models
+            )
+            if not checkpoint_paths:
+                checkpoint_paths = [best_model_path]
+            validation_series = sorted(training_directory.glob("*.xml"))[
+                : int(recovery_validation_config.get("max_tilt_series", 1))
+            ]
+            output_path = training_directory / (
+                f"recovery_validation_iter{iteration + 1}.json"
+            )
+            try:
+                best_model_path, recovery_error = evaluate_recovery_checkpoints(
+                    checkpoint_paths=checkpoint_paths,
+                    tilt_series_paths=validation_series,
+                    output_path=output_path,
+                    patch_size=int(
+                        recovery_validation_config.get(
+                            "patch_size", data_module_config["patch_size"]
+                        )
+                    ),
+                    patch_overlap=float(
+                        recovery_validation_config.get("patch_overlap", 0.5)
+                    ),
+                    batch_size=int(
+                        recovery_validation_config.get("batch_size", 8)
+                    ),
+                    max_patches=int(
+                        recovery_validation_config.get("max_patches", 8)
+                    ),
+                    downsample=iteration_settings["downsample"],
+                    apply_ctf=general_config["apply_ctf"],
+                    amplitude_angstrom=float(
+                        recovery_validation_config.get(
+                            "amplitude_angstrom", 10.0
+                        )
+                    ),
+                    seed=int(general_config["seed"]) + 10_000 * iteration,
+                    device=str(trainer.strategy.root_device),
+                )
+                print(
+                    "Selected checkpoint by perturbation recovery: "
+                    f"{best_model_path} (error={recovery_error:.4f})"
+                )
+            except Exception as exc:
+                if recovery_validation_config.get("fail_on_error", False):
+                    raise
+                logger.exception(
+                    "Perturbation-recovery validation failed; falling back to "
+                    "the best training-loss checkpoint: %s",
+                    exc,
+                )
         training_model_path = training_directory / "model.ckpt"
         copyfile(best_model_path, training_model_path)
         print(f"Best model after iteration {iteration}: {best_model_path}")
@@ -369,6 +429,10 @@ def train_miss_align(
     data_module_config = config["data_loading"]
     shift_generation_config = config["shift_generation"]
     alignment_config = config["tilt_series_alignment"]
+    recovery_validation_config = config.get(
+        "recovery_validation", {"enabled": False}
+    )
+    macro_convergence_config = config.get("macro_convergence", {"enabled": False})
 
     # track the path to the dataset
     training_directory = Path(general_config["training_directory"])
@@ -424,6 +488,28 @@ def train_miss_align(
     # working alignments from that iteration's snapshot.
     sync_start_iteration_xmls(start_iter, training_directory)
 
+    convergence_tracker = None
+    if macro_convergence_config.get("enabled", False):
+        if not recovery_validation_config.get("enabled", False):
+            raise ValueError(
+                "macro_convergence requires recovery_validation.enabled=true"
+            )
+        convergence_tracker = MacroConvergenceTracker(
+            min_iterations=int(
+                macro_convergence_config.get("min_iterations", 3)
+            ),
+            patience=int(macro_convergence_config.get("patience", 2)),
+            max_update_angstrom=float(
+                macro_convergence_config.get("max_update_angstrom", 0.5)
+            ),
+            max_recovery_error=float(
+                macro_convergence_config.get("max_recovery_error", 0.5)
+            ),
+            min_recovery_improvement=float(
+                macro_convergence_config.get("min_recovery_improvement", 0.01)
+            ),
+        )
+
     for x in range(start_iter, end_iter):
         # ============================================================
         # ================= model training step ======================
@@ -451,6 +537,7 @@ def train_miss_align(
             model_training_config,
             data_module_config,
             shift_generation_config,
+            recovery_validation_config,
             iteration_settings,
             dataloaders_per_trainer,
             pool_size,
@@ -472,6 +559,11 @@ def train_miss_align(
 
         # get list of all files to process for alignment
         tilt_series_list = list(training_directory.glob("*.xml"))
+        offsets_before = (
+            snapshot_global_offsets(tilt_series_list)
+            if convergence_tracker is not None
+            else None
+        )
 
         # run alignment in parallel over all available devices
         run_alignment_parallel(
@@ -502,6 +594,35 @@ def train_miss_align(
 
         iteration_model_path = iteration_directory / "model.ckpt"
         copyfile(training_model_path, iteration_model_path)
+        recovery_path = training_directory / f"recovery_validation_iter{x + 1}.json"
+        if recovery_path.exists():
+            copyfile(recovery_path, iteration_directory / recovery_path.name)
+
+        if convergence_tracker is not None:
+            if recovery_path.exists():
+                recovery_error = float(
+                    json.loads(recovery_path.read_text())[
+                        "selected_recovery_error"
+                    ]
+                )
+                update_angstrom = median_alignment_update_angstrom(
+                    before=offsets_before,
+                    paths_after=tilt_series_list,
+                )
+                print(
+                    "Macro-convergence metrics: "
+                    f"median update={update_angstrom:.4f} Å, "
+                    f"recovery error={recovery_error:.4f}"
+                )
+                if convergence_tracker.update(
+                    iteration=x + 1,
+                    update_angstrom=update_angstrom,
+                    recovery_error=recovery_error,
+                ):
+                    print(
+                        f"Automatic convergence reached after iteration {x + 1}."
+                    )
+                    break
 
         # training_model_path now points at the model just trained
         # (set after the worker above); the next iteration starts from it.

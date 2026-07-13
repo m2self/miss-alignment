@@ -45,6 +45,28 @@ shift_generation:
   fracture_probability: .5
   fracture_max_shift: 20.0       # specific strong shifts for high tilt images up to this value
 
+# Select the final checkpoint of each macro-iteration by recovery from a fixed,
+# held-out sinusoidal + contiguous-block corruption. This uses no ground truth.
+recovery_validation:
+  enabled: true
+  candidate_checkpoints: 3       # top train-loss checkpoints to compare
+  max_tilt_series: 1             # keep validation much cheaper than training
+  max_patches: 8
+  batch_size: 8
+  patch_overlap: 0.5
+  amplitude_angstrom: 10.0
+  fail_on_error: false           # fall back to train-loss selection if validation fails
+
+# Stop only when recovery is already good, recovery has plateaued, and the
+# median alignment update across tilt series is small for several iterations.
+macro_convergence:
+  enabled: true
+  min_iterations: 3
+  patience: 2
+  max_update_angstrom: 0.5
+  max_recovery_error: 0.5
+  min_recovery_improvement: 0.01
+
 tilt_series_alignment:
   patch_size: 96      # same as training patch size
   patch_overlap: 0.1  # tolerated overlap between patches used for optimizing the alignment
